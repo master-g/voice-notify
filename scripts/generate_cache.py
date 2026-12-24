@@ -112,7 +112,7 @@ def main() -> None:
     p.add_argument("--model", default="auto")
     p.add_argument("--codec", default=None)
     p.add_argument("--voice", default=None, help="Optional voice profile override defined in voices.json")
-    p.add_argument("--seed", type=int, default=101)
+    p.add_argument("--seed", type=int, default=None, help="Optional global base seed override (defaults to profile seed)")
     args = p.parse_args()
 
     base_dir = args.base_dir or default_base_dir()
@@ -156,7 +156,7 @@ def main() -> None:
         for (agent, event), phrases in PHRASE_VARIANTS.items():
             prof = voice_cfg.resolve_voice(agent, requested=args.voice)
             assert prof is not None
-            base_seed = prof.seed if prof.seed is not None else args.seed
+            base_seed = args.seed if args.seed is not None else prof.seed
 
             for v_idx, raw_text in enumerate(phrases):
                 out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"

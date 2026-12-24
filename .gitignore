@@ -5,3 +5,8 @@ __pycache__/
 local.mk
 .env.local
 PROJECT_MEMORY.md
+voices.json
+cache/
+logs/
+models/
+*.wav

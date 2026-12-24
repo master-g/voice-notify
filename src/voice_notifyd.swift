@@ -142,6 +142,88 @@ private let speakerKeywords = [
     "speaker", "扬声器", "スピーカー", "soundbar", "display", "monitor", "hdmi",
 ]
 
+private final class PlaybackDelegate: NSObject, AVAudioPlayerDelegate {
+    private let lock = NSLock()
+    private var _finished = false
+    private var _succeeded = false
+    private var _decodeError: String? = nil
+
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        lock.lock()
+        _finished = true
+        _succeeded = flag
+        lock.unlock()
+    }
+
+    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        lock.lock()
+        _finished = true
+        _succeeded = false
+        _decodeError = error.map { "\($0)" } ?? "unknown_decode_error"
+        lock.unlock()
+    }
+
+    func snapshot() -> (finished: Bool, succeeded: Bool, decodeError: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (_finished, _succeeded, _decodeError)
+    }
+}
+
+private func runSelfTestRoute() -> Int32 {
+    func snap(
+        id: AudioDeviceID = 1,
+        status: OSStatus = noErr,
+        name: String,
+        transport: String,
+        ds: String = "",
+        dsCode: String = "",
+        mic: MicrophoneState = .idle
+    ) -> AudioDeviceSnapshot {
+        AudioDeviceSnapshot(
+            id: id,
+            status: status,
+            name: name,
+            uid: "test-uid",
+            transport: transport,
+            dataSource: ds,
+            dataSourceFourCC: dsCode,
+            micState: mic
+        )
+    }
+
+    let idleIn = snap(name: "Test Mic", transport: "blue", mic: .idle)
+    let busyIn = snap(name: "Test Mic", transport: "blue", mic: .busy)
+    let unknownIn = snap(name: "Test Mic", transport: "blue", mic: .unknown(OSStatus(kAudioHardwareBadDeviceError)))
+
+    let cases: [(String, AudioDeviceSnapshot, AudioDeviceSnapshot, Bool, String)] = [
+        ("bt_headphones_idle", snap(name: "AirPods Pro", transport: "blue"), idleIn, true, "headphones_ready"),
+        ("bt_speaker_blocked", snap(name: "JBL Speaker", transport: "blue"), idleIn, false, "blocked_transport"),
+        ("bt_soundbar_blocked", snap(name: "Living Room Soundbar", transport: "blue"), idleIn, false, "blocked_transport"),
+        ("wired_hdpn_fourcc", snap(name: "Built-in Output", transport: "bltn", ds: "External", dsCode: "hdpn"), idleIn, true, "headphones_ready"),
+        ("wired_zh_headphone", snap(name: "内置输出", transport: "bltn", ds: "外置耳机", dsCode: ""), idleIn, true, "headphones_ready"),
+        ("builtin_speakers", snap(name: "MacBook Pro Speakers", transport: "bltn", ds: "Internal Speakers", dsCode: "ispk"), idleIn, false, "blocked_transport"),
+        ("usb_dac_named", snap(name: "USB-C Audio DAC", transport: "usb"), idleIn, true, "headphones_ready"),
+        ("usb_unnamed_blocked", snap(name: "   ", transport: "usb"), idleIn, false, "blocked_transport"),
+        ("usb_speaker_blocked", snap(name: "USB Desk Speaker", transport: "usb"), idleIn, false, "blocked_transport"),
+        ("hdmi_blocked", snap(name: "Monitor Audio", transport: "hdmi"), idleIn, false, "blocked_transport"),
+        ("virt_blocked", snap(name: "Virtual Audio Device", transport: "virt"), idleIn, false, "blocked_transport"),
+        ("mic_busy_blocked", snap(name: "AirPods Pro", transport: "blue"), busyIn, false, "blocked_mic_busy"),
+        ("mic_unknown_blocked", snap(name: "AirPods Pro", transport: "blue"), unknownIn, false, "blocked_mic_unknown"),
+        ("output_unknown_blocked", snap(id: AudioDeviceID(kAudioObjectUnknown), status: -1, name: "", transport: "unknown"), idleIn, false, "blocked_output_unknown"),
+    ]
+
+    for (label, outS, inS, expectAllowed, expectPrefix) in cases {
+        let v = evaluateRouteSnapshots(output: outS, input: inS)
+        if v.allowed != expectAllowed || !v.reason.hasPrefix(expectPrefix) {
+            fputs("[FAIL] route self-test \(label): got allowed=\(v.allowed) reason=\(v.reason)\n", stderr)
+            return 1
+        }
+    }
+    print("[PASS] evaluateRouteSnapshots self-test (\(cases.count)/\(cases.count) cases)")
+    return 0
+}
+
 private func looksLikeSpeaker(_ name: String) -> Bool {
     let lower = name.lowercased()
     for kw in speakerKeywords {
@@ -927,14 +1009,47 @@ final class VoiceNotifyDaemon {
             return
         }
 
-        guard player.prepareToPlay(), player.play() else {
-            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "start_failed"])
+        let delegate = PlaybackDelegate()
+        player.delegate = delegate
+
+        guard player.prepareToPlay() else {
+            log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "prepare_failed"])
+            return
+        }
+
+        // HIGH-01: Final route, TTL, and shutdown check AFTER reading WAV and prepareToPlay(), right before play().
+        if !isRunning() {
+            log(["action": "play_interrupted_shutdown", "agent": item.agent, "ev": item.event, "session": item.session])
+            return
+        }
+        let finalAge = monotonicNow() - item.enqueuedAt
+        if finalAge > ttlSec {
+            log(["action": "ttl_dropped_final", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(finalAge * 100) / 100])
+            return
+        }
+        let finalVerdict = checkRoute()
+        if !finalVerdict.allowed {
+            log([
+                "action": "blocked_preplay_final",
+                "agent": item.agent,
+                "ev": item.event,
+                "session": item.session,
+                "reason": finalVerdict.reason,
+                "dev": finalVerdict.output.name,
+                "source": source,
+            ])
+            return
+        }
+
+        let playStart = monotonicNow()
+        guard player.play() else {
+            log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "start_failed"])
             return
         }
 
         let maxPlaySec = max(player.duration + 5.0, 20.0)
-        let deadline = monotonicNow() + maxPlaySec
-        var nextRouteCheck = monotonicNow() + 0.05
+        let deadline = playStart + maxPlaySec
+        var nextRouteCheck = playStart + 0.05
 
         while player.isPlaying {
             if !isRunning() {
@@ -945,7 +1060,7 @@ final class VoiceNotifyDaemon {
             let now = monotonicNow()
             if now >= deadline {
                 player.stop()
-                log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "playback_timeout"])
+                log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "playback_timeout"])
                 return
             }
             if now >= nextRouteCheck {
@@ -964,7 +1079,41 @@ final class VoiceNotifyDaemon {
                 }
                 nextRouteCheck = now + 0.06
             }
-            usleep(25_000)
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.025))
+        }
+
+        // Allow AVAudioPlayerDelegate callback on RunLoop.main to settle (MEDIUM-06).
+        let settleDeadline = monotonicNow() + 0.5
+        while !delegate.snapshot().finished && monotonicNow() < settleDeadline {
+            usleep(10_000)
+        }
+        let elapsedSec = round((monotonicNow() - playStart) * 100) / 100
+        let snap = delegate.snapshot()
+        if let err = snap.decodeError {
+            log([
+                "action": "play_error",
+                "agent": item.agent,
+                "ev": item.event,
+                "session": item.session,
+                "reason": "decode_error",
+                "error": err,
+                "elapsed_s": elapsedSec,
+            ])
+            return
+        }
+        guard snap.finished && snap.succeeded else {
+            log([
+                "action": "play_error",
+                "agent": item.agent,
+                "ev": item.event,
+                "session": item.session,
+                "reason": "incomplete_playback",
+                "delegate_finished": snap.finished,
+                "delegate_succeeded": snap.succeeded,
+                "elapsed_s": elapsedSec,
+                "duration_s": round(player.duration * 100) / 100,
+            ])
+            return
         }
 
         log([
@@ -975,11 +1124,12 @@ final class VoiceNotifyDaemon {
             "prio": item.priority,
             "voice": voiceName,
             "f0": f0Med,
-            "dev": postDev,
+            "dev": finalVerdict.output.name,
             "source": source,
             "cache_hit": cacheHit,
             "synth_ms": synthMs,
             "duration_s": round(player.duration * 100) / 100,
+            "elapsed_s": elapsedSec,
         ])
     }
 
@@ -1205,67 +1355,101 @@ final class VoiceNotifyDaemon {
         ])
 
         let connQueue = DispatchQueue(label: "voice-notifyd.conn", qos: .userInitiated, attributes: .concurrent)
-        var consecutiveResourceErrors = 0
+        let errLock = NSLock()
+        var fatalAcceptError: Error? = nil
 
-        while isRunning() {
-            let cli = accept(serverFD, nil, nil)
-            if cli < 0 {
-                let err = errno
-                if !isRunning() { break }
-                if err == EINTR || err == ECONNABORTED || err == EAGAIN || err == EWOULDBLOCK {
-                    consecutiveResourceErrors = 0
-                    continue
-                }
-                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
-                    consecutiveResourceErrors += 1
-                    log(["event": "accept_transient_error", "errno": err, "count": consecutiveResourceErrors])
-                    if consecutiveResourceErrors >= 10 {
-                        throw NSError(domain: "voice-notifyd", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "Persistent accept() resource error: \(err)"])
+        let acceptThread = Thread { [weak self] in
+            guard let self = self else { return }
+            var consecutiveResourceErrors = 0
+            while self.isRunning() {
+                let cli = accept(self.serverFD, nil, nil)
+                if cli < 0 {
+                    let err = errno
+                    if !self.isRunning() { break }
+                    if err == EINTR || err == ECONNABORTED || err == EAGAIN || err == EWOULDBLOCK {
+                        consecutiveResourceErrors = 0
+                        continue
                     }
-                    usleep(50_000)
+                    if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                        consecutiveResourceErrors += 1
+                        self.log(["event": "accept_transient_error", "errno": err, "count": consecutiveResourceErrors])
+                        if consecutiveResourceErrors >= 10 {
+                            errLock.lock()
+                            fatalAcceptError = NSError(
+                                domain: "voice-notifyd",
+                                code: Int(err),
+                                userInfo: [NSLocalizedDescriptionKey: "Persistent accept() resource error: \(err)"]
+                            )
+                            errLock.unlock()
+                            self.shutdown()
+                            return
+                        }
+                        usleep(50_000)
+                        continue
+                    }
+                    self.log(["event": "accept_fatal_error", "errno": err])
+                    errLock.lock()
+                    fatalAcceptError = NSError(
+                        domain: "voice-notifyd",
+                        code: Int(err),
+                        userInfo: [NSLocalizedDescriptionKey: "Fatal accept() error: \(err)"]
+                    )
+                    errLock.unlock()
+                    self.shutdown()
+                    return
+                }
+                consecutiveResourceErrors = 0
+
+                guard configureSocketSafety(cli, timeoutSec: 0.5) else {
+                    close(cli)
                     continue
                 }
-                log(["event": "accept_fatal_error", "errno": err])
-                throw NSError(domain: "voice-notifyd", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "Fatal accept() error: \(err)"])
-            }
-            consecutiveResourceErrors = 0
 
-            guard configureSocketSafety(cli, timeoutSec: 0.5) else {
-                close(cli)
-                continue
-            }
-
-            if connSem.wait(timeout: .now()) != .success {
-                let busy = "{\"status\":\"busy\"}\n".data(using: .utf8)!
-                _ = writeAllWithDeadline(fd: cli, data: busy, deadline: monotonicNow() + 0.05)
-                close(cli)
-                continue
-            }
-
-            connQueue.async { [weak self] in
-                defer {
+                if self.connSem.wait(timeout: .now()) != .success {
+                    let busy = "{\"status\":\"busy\"}\n".data(using: .utf8)!
+                    _ = writeAllWithDeadline(fd: cli, data: busy, deadline: monotonicNow() + 0.05)
                     close(cli)
-                    self?.connSem.signal()
+                    continue
                 }
-                guard let self = self else { return }
-                let deadline = monotonicNow() + 0.5
-                let resp: String
-                switch readLineWithDeadline(fd: cli, maxBytes: maxReqBytes, deadline: deadline) {
-                case .line(let raw):
-                    resp = self.handleRequest(raw)
-                case .tooLarge:
-                    resp = "{\"status\":\"frame_too_large\"}\n"
-                case .incomplete:
-                    resp = "{\"status\":\"incomplete_frame\"}\n"
-                case .timeout:
-                    resp = "{\"status\":\"timeout\"}\n"
-                case .ioError:
-                    resp = "{\"status\":\"bad_frame\"}\n"
-                }
-                if let respData = resp.data(using: .utf8) {
-                    _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+
+                connQueue.async { [weak self] in
+                    defer {
+                        close(cli)
+                        self?.connSem.signal()
+                    }
+                    guard let self = self else { return }
+                    let deadline = monotonicNow() + 0.5
+                    let resp: String
+                    switch readLineWithDeadline(fd: cli, maxBytes: maxReqBytes, deadline: deadline) {
+                    case .line(let raw):
+                        resp = self.handleRequest(raw)
+                    case .tooLarge:
+                        resp = "{\"status\":\"frame_too_large\"}\n"
+                    case .incomplete:
+                        resp = "{\"status\":\"incomplete_frame\"}\n"
+                    case .timeout:
+                        resp = "{\"status\":\"timeout\"}\n"
+                    case .ioError:
+                        resp = "{\"status\":\"bad_frame\"}\n"
+                    }
+                    if let respData = resp.data(using: .utf8) {
+                        _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                    }
                 }
             }
+        }
+        acceptThread.start()
+
+        // Drive RunLoop.main so AVAudioPlayerDelegate callbacks are delivered reliably while running.
+        while isRunning() {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        }
+
+        errLock.lock()
+        let acceptErr = fatalAcceptError
+        errLock.unlock()
+        if let acceptErr = acceptErr {
+            throw acceptErr
         }
     }
 }
@@ -1274,6 +1458,9 @@ final class VoiceNotifyDaemon {
 
 signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
+if args.contains("--self-test-route") {
+    exit(runSelfTestRoute())
+}
 if args.contains("--check-route") {
     let v = checkRoute()
     let obj: [String: Any] = [

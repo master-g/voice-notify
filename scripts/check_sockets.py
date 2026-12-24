@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Health-check notify.sock and tts.sock (permissions + JSONL ping)."""
+"""Health-check notify.sock and tts.sock (socket type, owner UID, 0600 permissions, and JSONL ping)."""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -31,18 +32,35 @@ def ping_socket(path: Path, payload: dict) -> dict:
 
 def check_one(name: str, path: Path, payload: dict, wait_sec: float) -> bool:
     deadline = time.monotonic() + wait_sec
+    expected_uid = os.getuid()
     last_err = "missing"
     while True:
-        if path.exists():
-            try:
-                mode = os.stat(path).st_mode & 0o777
-                resp = ping_socket(path, payload)
-                if resp.get("status") == "ok":
-                    print(f"[OK] {name} ({oct(mode)}): {json.dumps(resp, ensure_ascii=False)}")
-                    return True
-                last_err = f"bad_status:{resp}"
-            except Exception as exc:
-                last_err = str(exc)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            st = None
+            last_err = str(exc)
+
+        if st is not None:
+            mode = st.st_mode & 0o777
+            if not stat.S_ISSOCK(st.st_mode):
+                last_err = f"not_a_socket(mode={oct(st.st_mode)})"
+            elif st.st_uid != expected_uid:
+                last_err = f"wrong_owner(uid={st.st_uid}, expected={expected_uid})"
+            elif mode != 0o600:
+                last_err = f"unsafe_permissions(mode={oct(mode)}, expected=0o600)"
+            else:
+                try:
+                    resp = ping_socket(path, payload)
+                    if resp.get("status") == "ok":
+                        print(f"[OK] {name} ({oct(mode)}): {json.dumps(resp, ensure_ascii=False)}")
+                        return True
+                    last_err = f"bad_status:{resp}"
+                except Exception as exc:
+                    last_err = str(exc)
+
         if time.monotonic() >= deadline:
             print(f"[FAIL] {name} ({path}): {last_err}", file=sys.stderr)
             return False
@@ -50,7 +68,7 @@ def check_one(name: str, path: Path, payload: dict, wait_sec: float) -> bool:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Ping voice-notifyd and tts_worker UDS sockets")
+    p = argparse.ArgumentParser(description="Verify socket ownership/0600 permissions and ping voice-notifyd & tts_worker")
     p.add_argument("--base-dir", type=Path, default=None)
     p.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for sockets to become ready")
     args = p.parse_args()

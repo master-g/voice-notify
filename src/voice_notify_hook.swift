@@ -8,6 +8,9 @@ private func monotonicNow() -> TimeInterval {
     Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000.0
 }
 
+// Unified 80 ms monotonic end-to-end budget shared across stdin read and UDS connect/write/read (MEDIUM-04).
+let processDeadline = monotonicNow() + 0.08
+
 private func resolveDefaultSockPath() -> String {
     let env = ProcessInfo.processInfo.environment
     if let envSock = env["VOICE_NOTIFY_SOCK"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envSock.isEmpty {
@@ -73,9 +76,8 @@ private func basename(_ path: String) -> String {
     return URL(fileURLWithPath: trimmed).lastPathComponent
 }
 
-/// Bounded non-blocking stdin read with monotonic deadline so an unclosed pipe never stalls the hook.
-private func readBoundedStdin(maxBytes: Int = 262_144, timeoutSec: TimeInterval = 0.05) -> Data {
-    let deadline = monotonicNow() + timeoutSec
+/// Bounded non-blocking stdin read capped by a monotonic deadline so an unclosed pipe never stalls the hook.
+private func readBoundedStdin(maxBytes: Int = 262_144, deadline: TimeInterval) -> Data {
     let origFlags = fcntl(STDIN_FILENO, F_GETFL, 0)
     if origFlags >= 0 {
         _ = fcntl(STDIN_FILENO, F_SETFL, origFlags | O_NONBLOCK)
@@ -292,9 +294,10 @@ var sessionID = "default"
 var projectName: String? = projectOverride
 var toolName: String? = nil
 
-// Read stdin only if non-TTY (bounded by 50 ms deadline so unclosed pipes never stall).
+// Read stdin only if non-TTY (bounded by <= 40 ms slice inside the unified 80 ms processDeadline).
 if isatty(STDIN_FILENO) == 0 {
-    let stdinData = readBoundedStdin()
+    let stdinDeadline = min(monotonicNow() + 0.04, processDeadline)
+    let stdinData = readBoundedStdin(deadline: stdinDeadline)
     if !stdinData.isEmpty,
        let json = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] {
         if let sid = (json["session_id"] as? String)
@@ -367,7 +370,8 @@ guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayou
     finish()
 }
 
-let deadline = monotonicNow() + 0.08
+let deadline = processDeadline
+guard monotonicNow() < deadline else { finish() }
 guard connectWithDeadline(fd: fd, path: sockPath, deadline: deadline) else { finish() }
 guard writeAllWithDeadline(fd: fd, data: lineData, deadline: deadline) else { finish() }
 drainResponseLineWithDeadline(fd: fd, deadline: deadline)

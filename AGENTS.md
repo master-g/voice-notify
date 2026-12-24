@@ -12,7 +12,7 @@
 
 - Start with [README.md](./README.md).
 - Swift sources: `src/voice_notifyd.swift` (daemon, CoreAudio route gate, in-memory `AVAudioPlayer` + mid-playback watchdog, priority queue/dedup, runtime TTS client) and `src/voice_notify_hook.swift` (80 ms UDS hook client and Claude/`agy`/Codex event mapping).
-- Python scripts: `scripts/tts_worker.py` (runtime Japanese TTS UDS worker), `scripts/generate_cache.py` (immutable generation-directory cache publisher), `scripts/check_sockets.py` (socket health check), and `scripts/verify_daemon.py` (full regression suite).
+- Python scripts: `scripts/tts_worker.py` (runtime Japanese TTS UDS worker), `scripts/generate_cache.py` (immutable generation-directory cache publisher), `scripts/check_sockets.py` (socket type/owner/`0600` + ping health check), `scripts/render_plist.py` (XML-safe `plistlib` template renderer), and `scripts/verify_daemon.py` (full regression suite).
 - Deployment & config templates: `config/voices.example.json`, `config/com.local.voice-notify.plist.template`, `config/com.local.voice-notify-tts.plist.template`, and `Makefile` (supports optional gitignored `local.mk` overrides).
 
 ## Commands

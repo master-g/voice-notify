@@ -147,39 +147,67 @@ def builtin_voice_config() -> VoiceConfig:
 
 def load_voice_config(base_dir: Path, explicit_path: Path | None = None) -> VoiceConfig:
     env_cfg = os.environ.get("VOICE_NOTIFY_VOICES_CONFIG", "").strip()
+    is_explicit = explicit_path is not None or bool(env_cfg)
     cfg_path = explicit_path or (Path(os.path.expanduser(env_cfg)) if env_cfg else (base_dir / "voices.json"))
     if not cfg_path.is_file():
+        if is_explicit:
+            raise FileNotFoundError(f"Explicit voices config not found: {cfg_path}")
         return builtin_voice_config()
 
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("voices"), dict) or not raw["voices"]:
         raise ValueError(f"Invalid voices config (expected non-empty 'voices' object): {cfg_path}")
 
+    cfg_dir = cfg_path.resolve().parent
     voices: dict[str, VoiceProfile] = {}
     for name, spec in raw["voices"].items():
         if not isinstance(name, str) or not name.strip() or not isinstance(spec, dict):
             raise ValueError(f"Invalid voice entry {name!r} in {cfg_path}")
-        ref_wav = os.path.expanduser(str(spec.get("ref_wav") or "").strip())
-        style = str(spec.get("style") or DEFAULT_STYLE_CAPTION).strip()
+
+        raw_ref = spec.get("ref_wav", "")
+        if not isinstance(raw_ref, str):
+            raise ValueError(f"Invalid ref_wav type for voice {name!r} in {cfg_path}")
+        ref_str = raw_ref.strip()
+        if ref_str:
+            expanded = Path(os.path.expanduser(ref_str))
+            ref_wav = str(expanded if expanded.is_absolute() else (cfg_dir / expanded).resolve())
+        else:
+            ref_wav = ""
+
+        raw_style = spec.get("style")
+        if raw_style is None:
+            style = DEFAULT_STYLE_CAPTION
+        elif isinstance(raw_style, str) and raw_style.strip():
+            style = raw_style.strip()
+        else:
+            raise ValueError(f"Invalid style for voice {name!r} in {cfg_path}")
         if BANNED_STYLE_RE.search(style):
             raise ValueError(f"Disallowed style token in voice {name!r} of {cfg_path}")
+
         ds_raw = spec.get("duration_scale", 1.0)
         if isinstance(ds_raw, bool) or not isinstance(ds_raw, (int, float)) or not math.isfinite(float(ds_raw)):
             raise ValueError(f"Invalid duration_scale for voice {name!r} in {cfg_path}")
         ds = float(ds_raw)
         if not (0.5 <= ds <= 2.0):
             raise ValueError(f"duration_scale out of range [0.5, 2.0] for voice {name!r} in {cfg_path}")
+
         seed_raw = spec.get("seed", 101)
         if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or not (0 <= seed_raw <= 2_147_483_647):
             raise ValueError(f"Invalid seed for voice {name!r} in {cfg_path}")
         voices[name] = VoiceProfile(name=name, ref_wav=ref_wav, style=style, duration_scale=ds, seed=seed_raw)
 
-    default_voice = str(raw.get("default_voice") or next(iter(voices.keys())))
-    if default_voice not in voices:
-        raise ValueError(f"default_voice {default_voice!r} not found in voices of {cfg_path}")
+    raw_default = raw.get("default_voice")
+    if raw_default is None:
+        default_voice = next(iter(voices.keys()))
+    elif isinstance(raw_default, str) and raw_default in voices:
+        default_voice = raw_default
+    else:
+        raise ValueError(f"default_voice {raw_default!r} not found in voices of {cfg_path}")
 
-    raw_map = raw.get("voice_by_agent") or {}
-    if not isinstance(raw_map, dict):
+    raw_map = raw.get("voice_by_agent")
+    if raw_map is None:
+        raw_map = {}
+    elif not isinstance(raw_map, dict):
         raise ValueError(f"voice_by_agent must be a dict in {cfg_path}")
     voice_by_agent: dict[str, str] = {}
     for agent_name, vname in raw_map.items():
@@ -588,6 +616,7 @@ class TTSWorker:
         max_cache_items: int = MAX_CACHE_ITEMS,
         allow_custom_style: bool = False,
         voices_config_path: Path | None = None,
+        init_storage: bool = False,
     ) -> None:
         ensure_volume_mounted(base_dir)
         self.base_dir = base_dir
@@ -601,6 +630,7 @@ class TTSWorker:
         self.codec_path = codec_path
         self.codec_id = file_fingerprint(codec_path)
         self.idle_unload_sec = idle_unload_sec
+        self.preload = preload
         self.seed = seed
         self.max_cache_items = max_cache_items
         self.allow_custom_style = allow_custom_style
@@ -626,12 +656,21 @@ class TTSWorker:
         self._meta: dict[str, dict[str, Any]] = {}
         self._lock_fd: int | None = None
         self._bound_sock_id: tuple[int, int] | None = None
+        self._storage_initialized = False
 
+        # HIGH-02: Do NOT touch shared cache/index or preload until single-instance flock is held in serve()
+        # (direct unit tests pass init_storage=True).
+        if init_storage:
+            self._init_storage_and_preload()
+
+    def _init_storage_and_preload(self) -> None:
+        if self._storage_initialized:
+            return
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.cache_dir, 0o700)
         self._load_and_reconcile_index()
-
-        if preload:
+        self._storage_initialized = True
+        if self.preload:
             with self._infer_lock:
                 self._ensure_runtime()
 
@@ -1162,10 +1201,12 @@ class TTSWorker:
     def serve(self) -> None:
         ensure_volume_mounted(self.base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        # HIGH-02: Acquire single-instance flock BEFORE touching cache/runtime/index.json or preloading MPS.
         self._acquire_instance_lock()
 
         srv: socket.socket | None = None
         try:
+            self._init_storage_and_preload()
             _safe_unlink_socket(self.sock_path)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(self.sock_path))

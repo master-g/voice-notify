@@ -9,6 +9,7 @@ import concurrent.futures
 import importlib.util
 import json
 import os
+import plistlib
 import socket
 import subprocess
 import sys
@@ -17,12 +18,16 @@ import threading
 import time
 from pathlib import Path
 
+if not __debug__:
+    raise SystemExit("Refuse to run verify_daemon.py with Python -O (assertions disabled)")
+
 REPO = Path(__file__).resolve().parent.parent
 DAEMON_BIN = REPO / "build" / "voice-notifyd"
 HOOK_BIN = REPO / "build" / "voice-notify-hook"
 WORKER_PY = REPO / "scripts" / "tts_worker.py"
 GEN_CACHE_PY = REPO / "scripts" / "generate_cache.py"
 CHECK_SOCKS_PY = REPO / "scripts" / "check_sockets.py"
+RENDER_PLIST_PY = REPO / "scripts" / "render_plist.py"
 
 
 def send_uds_raw(sock_path: str, raw_bytes: bytes, timeout: float = 2.0, chunk_size: int | None = None, delay: float = 0.0) -> bytes:
@@ -226,10 +231,11 @@ def check_worker_and_generator_unit() -> None:
     unknown_stop = worker_mod.render_phrase("mystery", "stop")
     assert "アンティグラビティ" not in unknown_stop and unknown_stop == "作業が完了しました。", f"Bad unknown fallback: {unknown_stop}"
 
-    # External voices.json loading + style safety validation
+    # External voices.json loading + strict schema/type/relative-path/explicit-missing checks (MEDIUM-03)
     with tempfile.TemporaryDirectory(prefix="vn-vcfg-") as td:
         bdir = Path(td)
-        fake_ref = bdir / "ref.wav"
+        fake_ref = bdir / "refs" / "ref.wav"
+        fake_ref.parent.mkdir(parents=True)
         fake_ref.write_bytes(b"RIFF")
         (bdir / "voices.json").write_text(
             json.dumps(
@@ -237,7 +243,7 @@ def check_worker_and_generator_unit() -> None:
                     "default_voice": "studio_a",
                     "voice_by_agent": {"claude": "studio_a", "agy": "studio_b"},
                     "voices": {
-                        "studio_a": {"ref_wav": str(fake_ref), "style": "Clear polite announcer tone.", "duration_scale": 1.1, "seed": 101},
+                        "studio_a": {"ref_wav": "refs/ref.wav", "style": "Clear polite announcer tone.", "duration_scale": 1.1, "seed": 101},
                         "studio_b": {"ref_wav": str(fake_ref), "style": "Bright polite announcer tone.", "duration_scale": 1.0, "seed": 42},
                     },
                 }
@@ -246,15 +252,43 @@ def check_worker_and_generator_unit() -> None:
         )
         loaded_cfg = worker_mod.load_voice_config(bdir)
         assert loaded_cfg.resolve_voice("claude").name == "studio_a"
+        assert loaded_cfg.resolve_voice("claude").ref_wav == str(fake_ref.resolve()), "Relative ref_wav must resolve against voices.json dir"
         assert loaded_cfg.resolve_voice("agy").name == "studio_b"
 
-        bad_cfg = bdir / "bad_voices.json"
-        bad_cfg.write_text(json.dumps({"voices": {"bad": {"ref_wav": str(fake_ref), "style": "whisper soft tone"}}}), encoding="utf-8")
+        # Explicit missing config must raise FileNotFoundError (never silently fall back)
         try:
-            worker_mod.load_voice_config(bdir, explicit_path=bad_cfg)
-            raise AssertionError("Expected disallowed style token to raise ValueError")
-        except ValueError:
+            worker_mod.load_voice_config(bdir, explicit_path=bdir / "does_not_exist.json")
+            raise AssertionError("Expected explicit missing voices config to raise FileNotFoundError")
+        except FileNotFoundError:
             pass
+
+        for bad_obj in (
+            {"voices": {"bad": {"ref_wav": str(fake_ref), "style": "whisper soft tone"}}},
+            {"voices": {"bad": {"ref_wav": 12345, "style": "Clear polite tone."}}},
+            {"voices": {"bad": {"ref_wav": str(fake_ref), "style": ["not-a-str"]}}},
+            {"voices": {"ok": {"ref_wav": str(fake_ref)}}, "voice_by_agent": []},
+        ):
+            bad_cfg = bdir / "bad_voices.json"
+            bad_cfg.write_text(json.dumps(bad_obj), encoding="utf-8")
+            try:
+                worker_mod.load_voice_config(bdir, explicit_path=bad_cfg)
+                raise AssertionError(f"Expected invalid voices config to raise ValueError: {bad_obj}")
+            except ValueError:
+                pass
+
+    # MEDIUM-02: plistlib template renderer safely handles '&' and spaces in paths
+    render_mod = load_module("render_plist", RENDER_PLIST_PY)
+    with tempfile.TemporaryDirectory(prefix="vn-plist-") as td:
+        out_plist = Path(td) / "test.plist"
+        special_base = "/tmp/a & b/voice notify"
+        render_mod.render_plist(
+            REPO / "config" / "com.local.voice-notify.plist.template",
+            out_plist,
+            {"__PREFIX__": "/tmp/bin & tools", "__BASE_DIR__": special_base, "__HOME__": "/tmp/home & user"},
+        )
+        subprocess.check_call(["plutil", "-lint", str(out_plist)], stdout=subprocess.DEVNULL)
+        loaded_plist = plistlib.loads(out_plist.read_bytes())
+        assert loaded_plist["ProgramArguments"][2] == special_base, loaded_plist
 
     # Cache key varies with codec_id, ref_wav, and duration_scale
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
@@ -304,6 +338,7 @@ def check_worker_and_generator_unit() -> None:
             idle_unload_sec=60.0,
             preload=False,
             max_cache_items=1,
+            init_storage=True,
         )
         assert outside.exists(), "Cache eviction deleted a file outside cache/runtime!"
         assert not (rt_dir / f"{valid_k1}.wav").exists(), "Oldest managed WAV should have been evicted"
@@ -335,6 +370,7 @@ def check_worker_and_generator_unit() -> None:
             codec_path="/nonexistent/weights.pth",
             idle_unload_sec=0.05,
             preload=False,
+            init_storage=True,
         )
 
         class DummyRT:
@@ -396,6 +432,7 @@ def check_worker_and_generator_unit() -> None:
             codec_path="/nonexistent/weights.pth",
             idle_unload_sec=60.0,
             preload=False,
+            init_storage=True,
         )
         res_noref = w.synthesize({"agent": "claude", "event": "stop", "text": "テスト。"})
         assert res_noref["status"] == "error" and res_noref["error"].startswith("missing_ref_wav:"), res_noref
@@ -472,7 +509,13 @@ def check_real_tts_worker_ipc() -> None:
                 resp = json.loads(send_uds_raw(str(sock), raw_req).decode("utf-8"))
                 assert resp["status"] == "bad_request", f"Expected bad_request for {raw_req!r}, got {resp}"
 
-            # Second worker instance against same base-dir fails cleanly without clobbering first socket
+            # HIGH-02: second worker instance fails on flock BEFORE touching shared cache/tmp files!
+            rt_dir = base / "cache" / "runtime"
+            in_progress_tmp = rt_dir / ("f" * 24 + ".tmp.wav")
+            active_unindexed = rt_dir / ("e" * 24 + ".wav")
+            in_progress_tmp.write_bytes(b"IN_PROGRESS_TMP")
+            active_unindexed.write_bytes(b"ACTIVE_WAV")
+
             dup = subprocess.run(
                 [sys.executable, str(WORKER_PY), "--base-dir", str(base), "--model", "/nonexistent/model.safetensors"],
                 stdout=subprocess.PIPE,
@@ -480,7 +523,16 @@ def check_real_tts_worker_ipc() -> None:
                 timeout=3.0,
             )
             assert dup.returncode != 0, "Duplicate tts_worker instance should have been blocked by flock!"
+            assert in_progress_tmp.read_bytes() == b"IN_PROGRESS_TMP", "HIGH-02 VIOLATION: duplicate worker deleted .tmp.wav before acquiring flock!"
+            assert active_unindexed.read_bytes() == b"ACTIVE_WAV", "HIGH-02 VIOLATION: duplicate worker deleted unindexed WAV before acquiring flock!"
             assert send_uds(str(sock), {"op": "ping"})["status"] == "ok", "First tts_worker socket was disrupted!"
+
+            # MEDIUM-01: check_sockets.py rejects non-0600 socket permissions and accepts 0600
+            check_mod = load_module("check_sockets", CHECK_SOCKS_PY)
+            os.chmod(sock, 0o644)
+            assert check_mod.check_one("tts", sock, {"op": "ping"}, wait_sec=0.0) is False, "check_sockets must reject 0644 socket!"
+            os.chmod(sock, 0o600)
+            assert check_mod.check_one("tts", sock, {"op": "ping"}, wait_sec=0.0) is True, "check_sockets must accept 0600 healthy socket!"
         finally:
             proc.terminate()
             proc.wait(timeout=3)
@@ -546,7 +598,10 @@ def check_prod_daemon_security_and_locks() -> None:
 def main() -> None:
     # 0. Static + unit checks
     check_worker_and_generator_unit()
-    subprocess.check_call(["python3", "-m", "py_compile", str(WORKER_PY), str(GEN_CACHE_PY), str(CHECK_SOCKS_PY)])
+    subprocess.check_call(["python3", "-m", "py_compile", str(WORKER_PY), str(GEN_CACHE_PY), str(CHECK_SOCKS_PY), str(RENDER_PLIST_PY)])
+
+    # MEDIUM-05: Execute production Swift evaluateRouteSnapshots() directly across 14 device/mic snapshots
+    subprocess.check_call([str(DAEMON_BIN), "--self-test-route"])
 
     # Check --check-route schema includes fail-closed mic_state
     route_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route"]).decode("utf-8"))
@@ -787,12 +842,23 @@ def main() -> None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
                 lats = [f.result() for f in [ex.submit(call_hook, i) for i in range(10)]]
             assert len(lats) == 10 and max(lats) < 150.0, f"Concurrent hook latency exceeded budget: {lats}"
-            wait_for_log(
+            # Wait for all 10 concurrent hooks to settle (either dry_run_play or overflow_dropped since maxQueueSize == 5)
+            conc_rows = wait_for_log(
                 log_path,
-                lambda rs: sum(1 for r in rs if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("conc-")) == 10,
+                lambda rs: sum(
+                    1
+                    for r in rs
+                    if r.get("action") in ("dry_run_play", "overflow_dropped")
+                    and str(r.get("session", "")).startswith("conc-")
+                )
+                == 10,
                 timeout=4.0,
-                desc="10 concurrent hooks drained",
+                desc="10 concurrent hooks settled",
             )
+            conc_played = sum(
+                1 for r in conc_rows if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("conc-")
+            )
+            assert conc_played >= 5, f"Expected at least maxQueueSize(5) plays from 10 concurrent hooks, got {conc_played}"
 
             # 3.14 Deterministic full-queue priority overflow + dedup rollback on eviction & reject
             mock_tts.mode = "gated"

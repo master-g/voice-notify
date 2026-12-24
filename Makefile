@@ -7,6 +7,8 @@ PREFIX ?= $(HOME)/.local/bin
 BASE_DIR ?= $(HOME)/Library/Application Support/voice-notify
 PLIST := $(HOME)/Library/LaunchAgents/com.local.voice-notify.plist
 TTS_PLIST := $(HOME)/Library/LaunchAgents/com.local.voice-notify-tts.plist
+STAGED_PLIST := build/com.local.voice-notify.plist
+STAGED_TTS_PLIST := build/com.local.voice-notify-tts.plist
 WORKER_BASE ?= /tmp/voice-notify-dev
 VENV_PY ?= python3
 TTS_MODEL ?= auto
@@ -35,7 +37,14 @@ cache: check-mount ## Pre-generate Japanese clip pool into an immutable generati
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
 	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"
 
-install-agent: check-mount build ## Stop old services, render plists, install binaries & LaunchAgents, and ping sockets
+install-agent: check-mount build ## Stage & validate plists offline first, then swap binaries/LaunchAgents and verify sockets
+	python3 scripts/render_plist.py config/com.local.voice-notify.plist.template "$(STAGED_PLIST)" \
+		"__PREFIX__=$(PREFIX)" "__BASE_DIR__=$(BASE_DIR)" "__HOME__=$(HOME)"
+	python3 scripts/render_plist.py config/com.local.voice-notify-tts.plist.template "$(STAGED_TTS_PLIST)" \
+		"__VENV_PY__=$(VENV_PY)" "__REPO_DIR__=$(REPO_DIR)" "__BASE_DIR__=$(BASE_DIR)" \
+		"__TTS_MODEL__=$(TTS_MODEL)" "__TTS_CODEC__=$(TTS_CODEC)" "__IDLE_UNLOAD__=$(IDLE_UNLOAD)" \
+		"__HF_HOME__=$(HF_HOME)" "__HOME__=$(HOME)"
+	plutil -lint "$(STAGED_PLIST)" "$(STAGED_TTS_PLIST)"
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify 2>/dev/null || true
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null || true
 	@for _ in 1 2 3 4 5 6 7 8; do \
@@ -49,15 +58,8 @@ install-agent: check-mount build ## Stop old services, render plists, install bi
 	printf '%s\n' "$(BASE_DIR)" > "$(HOME)/.config/voice-notify/base_dir"
 	rm -f "$(PREFIX)/voice-notifyd" "$(PREFIX)/voice-notify-hook"
 	install -m 0755 build/voice-notifyd build/voice-notify-hook "$(PREFIX)/"
-	python3 -c 'import pathlib, sys; tmpl, dst, *pairs = sys.argv[1:]; text = pathlib.Path(tmpl).read_text("utf-8"); [text := text.replace(k, v) for k, v in (p.split("=", 1) for p in pairs)]; pathlib.Path(dst).write_text(text, "utf-8")' \
-		config/com.local.voice-notify.plist.template "$(PLIST)" \
-		"__PREFIX__=$(PREFIX)" "__BASE_DIR__=$(BASE_DIR)" "__HOME__=$(HOME)"
-	python3 -c 'import pathlib, sys; tmpl, dst, *pairs = sys.argv[1:]; text = pathlib.Path(tmpl).read_text("utf-8"); [text := text.replace(k, v) for k, v in (p.split("=", 1) for p in pairs)]; pathlib.Path(dst).write_text(text, "utf-8")' \
-		config/com.local.voice-notify-tts.plist.template "$(TTS_PLIST)" \
-		"__VENV_PY__=$(VENV_PY)" "__REPO_DIR__=$(REPO_DIR)" "__BASE_DIR__=$(BASE_DIR)" \
-		"__TTS_MODEL__=$(TTS_MODEL)" "__TTS_CODEC__=$(TTS_CODEC)" "__IDLE_UNLOAD__=$(IDLE_UNLOAD)" \
-		"__HF_HOME__=$(HF_HOME)" "__HOME__=$(HOME)"
-	plutil -lint "$(PLIST)" "$(TTS_PLIST)"
+	cp "$(STAGED_PLIST)" "$(PLIST)"
+	cp "$(STAGED_TTS_PLIST)" "$(TTS_PLIST)"
 	launchctl bootstrap gui/$$(id -u) "$(TTS_PLIST)"
 	launchctl bootstrap gui/$$(id -u) "$(PLIST)"
 	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" --wait 6.0
@@ -70,23 +72,25 @@ stop: ## Unload and stop both LaunchAgents
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify 2>/dev/null || true
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null || true
 
-status: ## Show LaunchAgent status, socket health pings, and live CoreAudio route gate
-	@echo "=== voice-notifyd ==="
-	@if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify 2>/dev/null); then \
+status: ## Show LaunchAgent status, live CoreAudio route gate, and verify 0600 sockets (non-zero if unhealthy)
+	@rc=0; \
+	echo "=== voice-notifyd ==="; \
+	if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify 2>/dev/null); then \
 		printf '%s\n' "$$out" | head -n 15; \
 	else \
-		echo "not loaded"; \
-	fi
-	@echo "=== voice-notify-tts ==="
-	@if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null); then \
+		echo "not loaded"; rc=1; \
+	fi; \
+	echo "=== voice-notify-tts ==="; \
+	if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null); then \
 		printf '%s\n' "$$out" | head -n 15; \
 	else \
-		echo "not loaded"; \
-	fi
-	@echo "=== sockets ==="
-	@python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" || true
-	@echo "=== route ==="
-	@if [ -x "$(PREFIX)/voice-notifyd" ]; then "$(PREFIX)/voice-notifyd" --check-route; else ./build/voice-notifyd --check-route; fi
+		echo "not loaded"; rc=1; \
+	fi; \
+	echo "=== route ==="; \
+	if [ -x "$(PREFIX)/voice-notifyd" ]; then "$(PREFIX)/voice-notifyd" --check-route; else ./build/voice-notifyd --check-route; fi; \
+	echo "=== sockets ==="; \
+	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" || rc=1; \
+	exit $$rc
 
 check-route: build ## Print current CoreAudio headphone/mic gate verdict as JSON
 	./build/voice-notifyd --check-route

@@ -1,23 +1,23 @@
 # voice-notify
 
-> Local, privacy-first Japanese voice notification daemon for AI coding agents on macOS (Apple Silicon): native Swift CoreAudio headphone gate + in-memory `AVAudioPlayer` playback + optional runtime Irodori-TTS v5 synthesis.
+> Local, privacy-oriented Japanese voice notification daemon for AI coding agents on macOS (Apple Silicon): native Swift CoreAudio headphone gate + in-memory `AVAudioPlayer` playback + optional runtime Irodori-TTS v5 synthesis.
 
-**[简体中文简介](#简体中文简介)** · **[Architecture](#architecture)** · **[Privacy & Audio Gates](#privacy--audio-gates)** · **[Quick Start](#quick-start)** · **[Agent Hook Setup](#agent-hook-setup)** · **[Legal & Audio Notice](#legal--audio-notice)**
+**[简体中文简介](#简体中文简介)** · **[Architecture](#architecture)** · **[Privacy & Audio Gates](#privacy--audio-gates)** · **[Quick Start](#quick-start)** · **[Agent Hook Setup](#agent-hook-setup)** · **[Agent Blueprint Prompts](#agent-blueprint-prompts)** · **[Local Data & Privacy](#local-data--privacy)** · **[Legal & Audio Notice](#legal--audio-notice)**
 
 ---
 
 ## Why voice-notify?
 
-When running multiple coding agents (Claude Code, Antigravity, Codex, etc.) in parallel, terminal bells and banner notifications are easy to miss — yet spoken alerts must **never** leak through laptop speakers during a call or stutter under heavy compilation load.
+When running multiple coding agents (Claude Code, Antigravity, Codex, etc.) in parallel, terminal bells and banner notifications are easy to miss — yet spoken alerts should not leak through laptop speakers during a call or stutter under heavy compilation load.
 
-`voice-notify` solves this with a two-tier local architecture:
+`voice-notify` addresses this with a two-tier local architecture:
 
-- **Ultra-low-latency native Swift hook client (`voice-notify-hook`)**: 80 ms monotonic end-to-end deadline, bounded non-blocking stdin read, `SO_NOSIGPIPE`, always exits `0` (with `--emit-empty-json` emitting `{}` for strict hook contracts).
-- **Zero-stutter in-memory playback (`voice-notifyd`)**: Runs with `ProcessType=Interactive`, preloads WAV clips entirely into RAM via `AVFoundation` (`AVAudioPlayer(data:)`), and continuously monitors CoreAudio routing every 60 ms during playback — stopping immediately if headphones disconnect or a microphone activates.
+- **Low-latency native Swift hook client (`voice-notify-hook`)**: Bounded non-blocking stdin read, bounded UDS socket timeout (`SO_NOSIGPIPE`), always exits `0` (with `--emit-empty-json` emitting `{}` for strict hook contracts).
+- **In-memory playback under load (`voice-notifyd`)**: Runs with `ProcessType=Interactive`, preloads WAV clips into RAM via `AVFoundation` (`AVAudioPlayer(data:)`) to reduce playback stutter from storage/CPU contention, and polls CoreAudio routing (~60 ms interval) during playback to stop if headphones disconnect or a microphone becomes active.
 - **Two-tier routing (0-GPU fast path + runtime TTS)**:
-  - Standard events (`stop`, `permission_prompt`, `needs_input`, `error`, `notification`, `auth_success`) rotate non-repeatingly across a pre-generated multi-variant Japanese clip pool (`manifest.json`) in `< 1 ms` with **0 GPU / 0 cold start**.
-  - Dynamic events (`--project`, `--tool`, `--text`) or uncached scenarios route over a `0600` Unix Domain Socket (`tts.sock`) to `scripts/tts_worker.py` (content-addressed SHA-256 disk cache + automatic MPS idle unload + automatic fallback to static cache on timeout/error).
-- **Bring-Your-Own-Voice (`voices.json`)**: No third-party or copyrighted voice assets are bundled. Supply your own legally licensed, self-recorded, or open-licensed reference audio in `<base_dir>/voices.json`.
+  - Standard events (`stop`, `permission_prompt`, `needs_input`, `error`, `notification`, `auth_success`) select non-repeatingly from a pre-generated multi-variant Japanese clip pool (`manifest.json`) in memory without waking the GPU or Python worker.
+  - Dynamic events (`--project`, `--text`, or `--include-context` extracting `cwd`/`tool_name` from hook stdin) or uncached scenarios route over a `0600` Unix Domain Socket (`tts.sock`) to `scripts/tts_worker.py` (SHA-256 fingerprint-keyed disk cache + automatic MPS idle unload + automatic fallback to static cache on timeout/error).
+- **Bring-Your-Own-Voice (`voices.json`)**: No third-party or copyrighted voice assets are bundled. Supply your own self-recorded or explicitly authorized reference audio in `<base_dir>/voices.json`.
 
 ---
 
@@ -25,7 +25,7 @@ When running multiple coding agents (Claude Code, Antigravity, Codex, etc.) in p
 
 ```text
 Claude Code / Antigravity / Codex / custom hooks
-   │  (stdin JSON, < 15 ms typical, 80 ms hard deadline, exit 0)
+   │  (stdin JSON, ~10-20 ms typical, bounded read/socket timeouts, exit 0)
    ▼
 voice-notify-hook (Swift)
    │  UTF-8 JSONL over 0600 UDS (<base_dir>/notify.sock)
@@ -33,14 +33,14 @@ voice-notify-hook (Swift)
 voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
    ├── Priority queue (permission > needs_input/error > stop) & dedup w/ rollback
    ├── CoreAudio Gate #1 (pre-synth): headphone transport + fail-closed mic_state == idle
-   ├── Tier 1 (static event)  ──▶ manifest.json multi-variant pool (< 1 ms, 0 GPU)
+   ├── Tier 1 (static event)  ──▶ manifest.json multi-variant pool (0 GPU, 0 cold start)
    ├── Tier 2 (dynamic/miss)  ──▶ tts.sock (0600) ──▶ tts_worker.py (Irodori-TTS v5 on MPS)
    │                                                    ├── Strict schema & tag-strip defense
    │                                                    ├── F0 >= 200 Hz + peak QA gate
    │                                                    ├── Managed-path LRU disk cache
    │                                                    └── Monotonic idle MPS unload (600 s)
    ├── CoreAudio Gate #2 (post-synth) + post-synth TTL re-check + independent F0 >= 200 Hz gate
-   └── AVAudioPlayer(data:) in-RAM playback + 60 ms live route watchdog (stop on unplug/mic busy)
+   └── AVAudioPlayer(data:) in-RAM playback + ~60 ms route polling watchdog (stop on unplug/mic busy)
 ```
 
 ---
@@ -50,7 +50,8 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
 | Layer | Enforcement |
 |---|---|
 | **Output routing** | Allows only non-speaker Bluetooth (`blue`), wired headphones (`bltn` with `'hdpn'` FourCC or `headphone`/`耳机`), or named non-speaker USB audio (rejects unnamed USB devices and `speaker`/`扬声器`/`スピーカー`/`soundbar`/`display`/`monitor`/`hdmi`). |
-| **Microphone gate (fail-closed)** | Reads `kAudioDevicePropertyDeviceIsRunningSomewhere` on `default_input` (`kAudioObjectPropertyScopeInput`) only — never trusts output device `in_running`. Missing device or CoreAudio error maps to `unknown(OSStatus)` and **blocks playback**. |
+| **Microphone gate (fail-closed)** | Reads `kAudioDevicePropertyDeviceIsRunningSomewhere` on `default_input` (`kAudioObjectPropertyScopeInput`) only — never trusts output device `in_running`. Missing device or CoreAudio error maps to `unknown(OSStatus)` and blocks playback. |
+| **Mid-playback watchdog** | Polls CoreAudio routing every ~60 ms while playing and calls `player.stop()` if routing becomes disallowed. Note that polling introduces a small detection window rather than an instantaneous hardware mute. |
 | **Production anti-bypass** | `sim_route` / `sim_route_post` are rejected in production (`sim_route_disabled`). Only `--allow-sim-route` enables them for testing and forces `dry_run = true`. |
 | **Socket & instance safety** | Both `notify.sock` and `tts.sock` are `0600`, guarded by non-blocking `flock`, refuse to unlink non-socket paths, and verify `(st_dev, st_ino)` ownership before cleanup. |
 | **External volume safety** | When `BASE_DIR` resides under `/Volumes/<vol>`, `statfs` (Swift) and `os.path.ismount` (Python/Makefile) verify an active mount point before creating directories or writing logs. |
@@ -64,7 +65,7 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
 
 - **macOS on Apple Silicon** with Xcode Command Line Tools (`swiftc`).
 - **Python 3.10+** (standard library is enough for `make test` and `scripts/check_sockets.py`).
-- **For TTS synthesis (`make cache` / `tts_worker.py`)**: A Python virtualenv with [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS), PyTorch (MPS), `librosa`, `soundfile`, `torchaudio`, plus local weights for `Aratako/Irodori-TTS-v5-Small-MF` and `Semantic-DACVAE-Japanese-32dim`.
+- **For TTS synthesis (`make cache` / `tts_worker.py`)**: A dedicated Python virtualenv with [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS), PyTorch (MPS), `librosa`, `soundfile`, `torchaudio`, plus local weights for [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) and [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (plus any Hugging Face tokenizer/config files cached under `HF_HOME`, since `tts_worker.py` defaults to `HF_HUB_OFFLINE=1`).
 
 ### 1. Build & Run Self-Tests (No GPU or Audio Required)
 
@@ -76,15 +77,15 @@ make check-route
 
 ### 2. Configure Your Voice Profiles & Paths
 
-Copy the example voice configuration into your runtime `BASE_DIR` (defaults to `~/Library/Application Support/voice-notify`, or override via `local.mk` / `VOICE_NOTIFY_BASE_DIR`):
+Copy the example voice configuration into your runtime `BASE_DIR` (defaults to `~/Library/Application Support/voice-notify`, or override via `local.mk` / `BASE_DIR=...`):
 
 ```bash
 mkdir -p "$HOME/Library/Application Support/voice-notify"
 cp config/voices.example.json "$HOME/Library/Application Support/voice-notify/voices.json"
-# Edit voices.json and set ref_wav to your own clean, licensed reference WAV (5-15 s, mono/stereo)
+# Edit voices.json and point ref_wav to your own clean, self-recorded or explicitly authorized reference WAV (5-15 s)
 ```
 
-Optional local overrides (gitignored): create `local.mk` in the repo root:
+Optional local overrides (gitignored): create `local.mk` in the repo root (recommended so `make cache`, `make install-agent`, and `make status` share one consistent configuration; keep the cloned repo in place because the TTS LaunchAgent runs `scripts/tts_worker.py` directly from `REPO_DIR`):
 
 ```makefile
 BASE_DIR := /Volumes/MySSD/voice-notify
@@ -191,6 +192,91 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 > Antigravity `Stop` rules implemented in `voice-notify-hook`: subagents (`rootConversationId != conversationId`) and `USER_CANCELED` are always suppressed; `ERROR` and budget exhaustion still alert (`error`) even when `fullyIdle == false`; normal `Stop` is suppressed while `fullyIdle == false`.
 
+### OpenAI Codex CLI (`~/.codex/hooks.json`, requires `[features] hooks = true` in `~/.codex/config.toml`)
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "~/.local/bin/voice-notify-hook --agent codex --event stop", "timeout": 5 }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          { "type": "command", "command": "~/.local/bin/voice-notify-hook --agent codex --event permission_prompt", "timeout": 5 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(request_user_input|request_user_input_async)$",
+        "hooks": [
+          { "type": "command", "command": "~/.local/bin/voice-notify-hook --agent codex --event needs_input", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+---
+
+## Agent Blueprint Prompts
+
+Want an AI coding agent (Claude Code, Codex, Antigravity, Pi, etc.) to recreate this project from scratch, port it to another OS/TTS backend, or wire up a new agent harness? Copy one of the prompts below directly into your agent session.
+
+### 1. Recreate From Scratch (Same Architecture & Safety Invariants)
+
+```text
+Build a local, privacy-first voice notification system for AI coding agents on macOS (Apple Silicon), modeled after the architecture and invariants of `voice-notify`:
+
+1. Two native Swift binaries (zero SwiftPM dependencies, compiled with `swiftc -O`):
+   - `voice-notify-hook`: fire-and-forget UDS JSONL client; single monotonic 80 ms end-to-end budget across non-blocking stdin read + connect/write/read; `SO_NOSIGPIPE`; always exits 0; `--emit-empty-json` prints `{}` on every exit path; maps Claude Code, Antigravity (`agy`), and Codex hook payloads into `stop`, `permission_prompt`, `needs_input`, `error`, `notification`.
+   - `voice-notifyd`: runs as a `ProcessType=Interactive` LaunchAgent; `0600` UDS `notify.sock` guarded by non-blocking `flock`, `S_ISSOCK` check, and `(st_dev, st_ino)` cleanup; priority queue (`permission_prompt` > `needs_input`/`error` > `stop`) with monotonic dedup committed only after enqueue (rolled back on eviction); in-memory `AVAudioPlayer(data:)` playback with `AVAudioPlayerDelegate` completion tracking and live CoreAudio route monitoring.
+2. CoreAudio fail-closed privacy gate:
+   - Allow only non-speaker Bluetooth (`blue`), wired headphones (`bltn` + `'hdpn'`/`headphone`), or named non-speaker USB audio.
+   - Read `kAudioDevicePropertyDeviceIsRunningSomewhere` on `default_input` (`kAudioObjectPropertyScopeInput`) only; model mic state as 3-state (`idle` / `busy` / `unknown(OSStatus)`) and block on anything other than `idle`.
+   - Re-check routing before synthesis, immediately before `player.play()` (after `prepareToPlay()`), and continuously during playback.
+   - Reject simulated routes (`sim_route`) in production unless `--allow-sim-route` is explicitly passed (and force `dry_run = true`).
+3. Two-tier routing & runtime TTS worker (`scripts/tts_worker.py` + `scripts/generate_cache.py`):
+   - Standard static events rotate non-repeatingly across an immutable generation-published `manifest.json` pool (0 GPU, 0 cold start).
+   - Dynamic context (`project`/`tool`/`text`) or cache misses call a `0600` UDS Python worker (`tts.sock`, single-instance `flock` acquired *before* touching shared cache, split state/inference locks, strict request schema validation, managed-path-only LRU eviction, monotonic idle GPU unload, and `F0 >= 200 Hz` + peak QA gates).
+   - Keep voice profiles and user-supplied licensed reference WAVs strictly outside the repo in `<base_dir>/voices.json`; verify `/Volumes/<vol>` with `statfs`/`os.path.ismount` before creating directories or writing logs.
+4. Verification & deployment:
+   - Ship a zero-GPU stdlib regression suite (`scripts/verify_daemon.py`) that fails loudly on timeouts, tests real routing predicate snapshots, production `sim_route` rejection, JSONL fragmentation, single-instance `flock`, deterministic full-queue priority overflow + dedup rollback, managed-path cache eviction, and 10 concurrent hooks.
+   - Render LaunchAgent plists safely via `plistlib` and verify `0600` socket permissions + ping health after install.
+```
+
+### 2. Port to Another Language / TTS Backend (e.g., English/Chinese, Kokoro / Piper / Local API)
+
+```text
+Inspect this repository (`voice-notify`) and adapt it to my environment while preserving all privacy, security, and latency invariants:
+- Target OS / audio backend: [macOS CoreAudio | Linux PipeWire/PulseAudio | Windows WASAPI]
+- Target spoken language & style: [e.g., concise English / Mandarin / Japanese]
+- Target TTS backend: [e.g., Kokoro-82M / Piper / Qwen3-TTS / local OpenAI-compatible TTS server]
+- Target coding agents: [e.g., Claude Code, Codex, Antigravity, OpenCode, Pi]
+
+Requirements:
+1. Keep the two-tier architecture: pre-generated multi-variant static clip pool (5-6 variants per agent/scenario, non-repeating rotation, 0 GPU) + optional runtime synthesis with managed-path LRU cache and automatic static fallback on timeout/error.
+2. Keep the fail-closed headphone + microphone gate (block speakers/HDMI/virtual outputs and block whenever mic is busy or unknown), single-instance `flock`, `0600` socket permissions, and strict production rejection of simulated routes.
+3. Keep all voice profiles and reference audio strictly in an external `<base_dir>/voices.json` (never commit personal paths or third-party audio).
+4. Update `scripts/verify_daemon.py` so `make test` validates the adapted routing, phrase pool, and worker contract without requiring GPU weights.
+```
+
+### 3. Add a New Agent Harness Integration (e.g., Pi / OMP / OpenCode / Custom CLI)
+
+```text
+Add first-class support for the `[AGENT_NAME]` coding harness to `voice-notify`:
+1. Inspect `[AGENT_NAME]`'s native hook or extension lifecycle events and identify exact signals for: task completed (`stop`), permission approval (`permission_prompt`), user question / plan confirmation (`needs_input`), and failure (`error`), plus how to filter out subagents, headless runs, and user cancellations.
+2. Add an integration adapter (either hook payload mapping in `src/voice_notify_hook.swift` or a minimal in-process UDS JSONL client extension under `integrations/` that connects to `notify.sock` with an 80 ms timeout and fails silently).
+3. Add 5-6 distinct harness-specific phrase variants per scenario to `scripts/tts_worker.py` and add unit + end-to-end regression tests in `scripts/verify_daemon.py`.
+4. Document the exact setup snippet in `README.md` without modifying my live host configs until I confirm.
+```
+
 ---
 
 ## Makefile Commands
@@ -208,10 +294,21 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 ---
 
+## Local Data & Privacy
+
+All runtime files stay strictly on your machine under `<base_dir>`:
+
+- `<base_dir>/logs/daemon.jsonl` (rotated at 5 MB): records event names, session IDs, audio output/input device names, route reasons, and playback status.
+- `<base_dir>/cache/runtime/index.json` (`0600`) & `*.wav` (`0600`, inside `0700` dir, bounded to 250 items): caches dynamic TTS clips keyed by a 24-hex SHA-256 hash of `(model fingerprint, codec fingerprint, voice, ref WAV fingerprint, text, style, seed, duration_scale)`. Note that `index.json` stores the synthesized phrase text locally for debugging/bookkeeping; by default, `voice-notify-hook` does **not** send project/tool context unless `--include-context`, `--project`, or `--text` is explicitly passed.
+- **Cleanup & sharing**: To wipe runtime history, delete `<base_dir>/cache/runtime/` and `<base_dir>/logs/`. Always redact session IDs, device names, and custom text before attaching logs to public issue reports.
+
+---
+
 ## Legal & Audio Notice
 
 - **Source code license**: MIT (see [LICENSE](./LICENSE)).
-- **No bundled voice assets or weights**: This repository contains **zero** audio files, voice clones, or model weights. Users must provide their own legally authorized, self-recorded, or permissively licensed reference audio in `voices.json`, and comply with the licenses and terms of any upstream TTS models (such as `Aratako/Irodori-TTS-v5-Small-MF` and `Semantic-DACVAE-Japanese-32dim`) and applicable laws regarding voice rights.
+- **No bundled voice assets or weights**: This repository contains **zero** audio files, voice clones, or model weights.
+- **Voice rights & upstream model ethics**: Users must supply only self-recorded or explicitly authorized reference audio in `voices.json`, and must comply with applicable voice/publicity rights and the license & ethical use terms of upstream models — notably [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) (MIT, with explicit ethical notice requiring consent before cloning/imitating an individual's voice) and [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (MIT).
 
 ---
 
@@ -219,6 +316,6 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 面向 Apple Silicon macOS 的本地日语语音事件通知系统，适用于 Claude Code、Antigravity、Codex 等 AI 编程代理：
 
-- **隐私门禁防外放**：进程内 CoreAudio 路由检测，仅在蓝牙耳机、有线耳机或具名非扬声器 USB 音频连接且默认输入麦克风明确空闲（`idle`，读取失败或未知一律闭锁）时播报；合成前、合成后、播放期间全程监控，摘耳机或开麦即刻停播。
-- **高负载零卡顿**：守护进程以 `ProcessType=Interactive` 运行，使用 `AVAudioPlayer(data:)` 将 WAV 整段预加载进内存后播放；固定场景直接走 `manifest.json` 多变体池零 GPU 轮播（`< 1 ms`），带动态参数或缓存未命中时才走 `tts.sock` 实时合成并在空闲后自动卸载模型。
-- **合规解耦**：仓库不含任何第三方音频或模型权重，音色与参考音频通过外部 `<base_dir>/voices.json` 配置（示例见 [config/voices.example.json](./config/voices.example.json)），本机路径通过 `local.mk`（已 `.gitignore`）或环境变量覆盖。
+- **隐私门禁防外放**：进程内 CoreAudio 路由检测，仅在蓝牙耳机、有线耳机或具名非扬声器 USB 音频连接且默认输入麦克风明确空闲（`idle`，读取失败或未知一律闭锁）时播报；合成前、合成后及播放期间约每 60 ms 持续复核，摘耳机或开麦即停播。
+- **高负载防卡顿**：守护进程以 `ProcessType=Interactive` 运行，使用 `AVAudioPlayer(data:)` 将 WAV 整段预加载进内存后播放；固定场景直接走 `manifest.json` 多变体池零 GPU 轮播，带动态参数或缓存未命中时才走 `tts.sock` 实时合成并在空闲后自动卸载模型。
+- **合规解耦与 Agent 复刻**：仓库不含任何第三方音频或模型权重，音色与参考音频通过外部 `<base_dir>/voices.json` 配置（示例见 [config/voices.example.json](./config/voices.example.json)），本机路径通过忽略的 `local.mk` 或环境变量覆盖；上方 [Agent Blueprint Prompts](#agent-blueprint-prompts) 提供了可直接交给 Claude Code / Codex / Antigravity 用于从零复刻、跨平台/换 TTS 引擎移植或扩展新 harness 的提示词。
