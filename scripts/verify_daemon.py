@@ -308,6 +308,17 @@ def check_worker_and_generator_unit() -> None:
     finally:
         tmp_ref.unlink(missing_ok=True)
 
+    # Incremental cache reuse requires an identical input fingerprint (ref WAV, style, seed, model, codec)
+    with tempfile.TemporaryDirectory(prefix="vn-reuse-") as td:
+        clip = Path(td) / "clip.wav"
+        clip.write_bytes(b"RIFF")
+        entry = {"wav": str(clip), "f0_med_hz": 350.0, "fingerprint": "fp-a"}
+        assert gen_mod.reusable_clip(entry, "fp-a") == clip
+        assert gen_mod.reusable_clip(entry, "fp-b") is None, "Changed inputs must not reuse the old clip"
+        assert gen_mod.reusable_clip({"wav": str(clip), "f0_med_hz": 350.0}, "fp-a") is None, "Legacy entries must be regenerated"
+        assert gen_mod.reusable_clip({**entry, "f0_med_hz": 150.0}, "fp-a") is None
+        assert gen_mod.reusable_clip({**entry, "wav": str(clip) + ".missing"}, "fp-a") is None
+
     # Cache eviction must NEVER delete paths outside cache/runtime, and startup reconciles orphans + perms
     with tempfile.TemporaryDirectory(prefix="vn-h3-") as td:
         base = Path(td) / "base"

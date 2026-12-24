@@ -22,15 +22,27 @@ from tts_worker import (
     MIN_F0_HZ,
     MIN_PEAK,
     PHRASE_VARIANTS,
+    cache_key,
     default_base_dir,
     default_codec_path,
     ensure_volume_mounted,
+    file_fingerprint,
     load_voice_config,
     measure_f0_and_normalize,
     resolve_model_path,
 )
 
 KEEP_GENERATIONS = 2
+
+
+def reusable_clip(entry: dict | None, fingerprint: str) -> Path | None:
+    """Return the existing WAV only if it was generated from exactly the same inputs."""
+    if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+        return None
+    if float(entry.get("f0_med_hz", 0.0)) < MIN_F0_HZ:
+        return None
+    src = Path(str(entry.get("wav") or ""))
+    return src if src.is_file() else None
 
 
 def prune_old_generations(cache_dir: Path, keep_names: set[str], max_keep: int = KEEP_GENERATIONS) -> None:
@@ -171,19 +183,8 @@ def main() -> None:
             rt_holder.append(rt_obj)
         return rt_holder[0]
 
-    def _can_reuse(entry: dict | None, *, voice: str, text: str, duration_scale: float) -> Path | None:
-        if not isinstance(entry, dict):
-            return None
-        if entry.get("voice") != voice or entry.get("text") != text:
-            return None
-        if entry.get("model") != model_label:
-            return None
-        if round(float(entry.get("duration_scale", 1.0)), 3) != round(float(duration_scale), 3):
-            return None
-        if float(entry.get("f0_med_hz", 0.0)) < MIN_F0_HZ:
-            return None
-        src = Path(str(entry.get("wav") or ""))
-        return src if src.is_file() else None
+    model_id = file_fingerprint(ckpt)
+    codec_id = file_fingerprint(codec)
 
     def _build_all(gen_dir: Path) -> dict[str, dict]:
         manifest: dict[str, dict] = {}
@@ -198,12 +199,17 @@ def main() -> None:
                 entry_key = f"{agent}:{event}#{v_idx}"
                 out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
 
-                src_wav = _can_reuse(
-                    existing_manifest.get(entry_key),
+                fingerprint = cache_key(
+                    model_id=model_id,
+                    codec_id=codec_id,
                     voice=prof.name,
+                    ref_wav=prof.ref_wav,
                     text=raw_text,
+                    style=prof.style,
+                    seed=base_seed + v_idx * 7,
                     duration_scale=prof.duration_scale,
                 )
+                src_wav = reusable_clip(existing_manifest.get(entry_key), fingerprint)
                 if src_wav is not None:
                     shutil.copy2(src_wav, out_wav)
                     cloned = dict(existing_manifest[entry_key])
@@ -245,6 +251,7 @@ def main() -> None:
                             "model": model_label,
                             "text": raw_text,
                             "seed": seed,
+                            "fingerprint": fingerprint,
                             "duration_scale": prof.duration_scale,
                             "wav": str(out_wav),
                             "duration_s": round(dur, 2),
