@@ -7,6 +7,7 @@ Strict contract:
 - Hard F0 >= 200 Hz vocal pitch gate + peak normalization/clipping guard + duration sanity check.
 - Strict request schema validation + inline v5 tag injection defense (strips [...] and <...>).
 - Atomic WAV cache writes + managed-path-only bounded LRU cache eviction & startup reconciliation.
+- Backend follows the model path: a checkpoint file runs on PyTorch/MPS, an mlx-audio model directory runs on MLX.
 - Voice profiles & reference audio paths are loaded from external <base_dir>/voices.json (no bundled third-party audio).
 """
 from __future__ import annotations
@@ -47,6 +48,9 @@ SOCK_PROBE_MAX_FAILURES = 3
 REQ_DEADLINE_SEC = 40.0
 CACHE_KEY_RE = re.compile(r"^[0-9a-f]{24}$")
 SYNTH_MODULES = ("librosa", "numpy", "soundfile", "torch", "torchaudio", "irodori_tts")
+MLX_SYNTH_MODULES = ("librosa", "numpy", "soundfile", "mlx_audio")
+# Unbounded, MLX's buffer cache keeps 3+ GB resident between clips.
+MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 ALLOWED_OPS = {"ping", "unload", "synthesize"}
 BANNED_STYLE_RE = re.compile(r"\b(?:whisper|quiet|soft|male|gentle)\b", re.IGNORECASE)
 
@@ -719,6 +723,11 @@ class TTSWorker:
         self.lock_path = base_dir / ".tts-worker.lock"
         self.cache_dir = base_dir / "cache" / "runtime"
         self.meta_path = self.cache_dir / "index.json"
+        self.is_mlx = os.path.isdir(model_path)
+        if self.is_mlx:
+            # MLX conversions ship their own codec next to the weights.
+            codec_path = os.path.join(model_path, "dacvae", "model.safetensors")
+            model_path = os.path.join(model_path, "model.safetensors")
         self.model_path = model_path
         self.model_id = file_fingerprint(model_path)
         self.model_label = Path(model_path).parent.name + "/" + Path(model_path).name
@@ -862,7 +871,8 @@ class TTSWorker:
 
     def _synth_problems(self) -> list[str]:
         """Cheap readiness check (no heavy imports, no model load) reported by ping."""
-        problems = [f"missing_module:{m}" for m in SYNTH_MODULES if importlib.util.find_spec(m) is None]
+        modules = MLX_SYNTH_MODULES if self.is_mlx else SYNTH_MODULES
+        problems = [f"missing_module:{m}" for m in modules if importlib.util.find_spec(m) is None]
         if not os.path.isfile(self.model_path):
             problems.append("missing_model")
         if os.path.isabs(self.codec_path) and not os.path.isfile(self.codec_path):
@@ -874,11 +884,15 @@ class TTSWorker:
         return problems
 
     def _ensure_imports(self) -> None:
-        if self._torch is not None:
+        if self._np is not None:
             return
         import librosa
         import numpy as np
         import soundfile as sf
+
+        if self.is_mlx:
+            self._librosa, self._sf, self._np = librosa, sf, np
+            return
         import torch
         import torchaudio
 
@@ -896,34 +910,103 @@ class TTSWorker:
         if self._rt is not None:
             return 0.0
         self._ensure_imports()
-        from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
-
         self.model_id = file_fingerprint(self.model_path)
         self.codec_id = file_fingerprint(self.codec_path)
 
         t0 = time.perf_counter()
-        self._rt = InferenceRuntime.from_key(
-            RuntimeKey(
-                checkpoint=self.model_path,
-                codec_repo=self.codec_path,
-                model_device="mps",
-                codec_device="mps",
-                model_precision="fp32",
-                codec_precision="fp32",
+        if self.is_mlx:
+            import mlx.core as mx
+            from mlx_audio.tts.utils import load_model
+
+            mx.set_cache_limit(MLX_CACHE_LIMIT_BYTES)
+            self._rt = load_model(Path(self.model_path).parent)
+        else:
+            from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
+
+            self._rt = InferenceRuntime.from_key(
+                RuntimeKey(
+                    checkpoint=self.model_path,
+                    codec_repo=self.codec_path,
+                    model_device="mps",
+                    codec_device="mps",
+                    model_precision="fp32",
+                    codec_precision="fp32",
+                )
             )
-        )
         self._model_last_used = time.monotonic()
         load_ms = (time.perf_counter() - t0) * 1000.0
         print(f"[tts-worker] loaded {self.model_label} in {load_ms:.0f} ms", flush=True)
         return load_ms
 
+    def _ref_latent_path(self, ref_wav: str) -> Path:
+        raw = json.dumps([self.codec_id, file_fingerprint(ref_wav)], ensure_ascii=False)
+        return self.cache_dir / f"ref-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]}.npy"
+
+    def _mlx_ref_latent(self, ref_wav: str) -> Any:
+        """Encode the reference once and reuse it from disk (encoding adds ~3 GB and seconds to every cold start)."""
+        import mlx.core as mx
+
+        path = self._ref_latent_path(ref_wav)
+        try:
+            return mx.array(self._np.load(path, allow_pickle=False))
+        except (OSError, ValueError, EOFError):
+            pass
+        cfg = self._rt.config
+        latent, _ = self._rt._v5_encode_reference(
+            [ref_wav],
+            max_ref_seconds=cfg.ref_max_seconds,
+            normalize_db=cfg.sampler.ref_normalize_db,
+            ensure_max=cfg.sampler.ref_ensure_max,
+        )
+        arr = self._np.array(latent.astype(mx.float32))
+        ensure_volume_mounted(self.cache_dir)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as f:
+            self._np.save(f, arr)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return mx.array(arr)
+
+    def _infer(self, *, text: str, ref_wav: str, style: str, duration_scale: float, seed: int) -> tuple[Any, int]:
+        """Run one synthesis on the loaded backend and return (samples-first float32 array, sample_rate)."""
+        if self.is_mlx:
+            res = next(
+                self._rt.generate(
+                    text,
+                    ref_latent=self._mlx_ref_latent(ref_wav),
+                    style_caption=style,
+                    duration_scale=duration_scale,
+                    seed=seed,
+                )
+            )
+            return self._np.array(res.audio, dtype=self._np.float32), int(res.sample_rate)
+
+        from irodori_tts.inference_runtime import SamplingRequest
+
+        res = self._rt.synthesize(
+            SamplingRequest(
+                text=text,
+                ref_wav=ref_wav,
+                style_caption=style,
+                duration_scale=duration_scale,
+                seed=seed,
+            )
+        )
+        arr = res.audio.detach().cpu().float().numpy()
+        return (arr.T if arr.ndim == 2 else arr), int(res.sample_rate)
+
     def _unload_runtime(self) -> None:
         if self._rt is None:
             return
-        self._rt.unload()
+        if not self.is_mlx:
+            self._rt.unload()
         self._rt = None
         self._model_last_used = 0.0
         gc.collect()
+        if self.is_mlx:
+            import mlx.core as mx
+
+            mx.clear_cache()
         if self._torch is not None and self._torch.backends.mps.is_available():
             self._torch.mps.empty_cache()
         print("[tts-worker] idle-unloaded model weights", flush=True)
@@ -1141,8 +1224,6 @@ class TTSWorker:
                     if wav_path is None:
                         return {"status": "error", "error": "invalid_cache_key"}
 
-                    from irodori_tts.inference_runtime import SamplingRequest
-
                     clean_chars = max(1, sum(1 for c in text if c not in "。、！？!?., "))
                     max_dur_s = max(10.0, clean_chars * 0.45)
 
@@ -1151,21 +1232,16 @@ class TTSWorker:
                         if deadline is not None and time.monotonic() >= deadline:
                             return {"status": "error", "error": "deadline_exceeded"}
                         cur_seed = seed + attempt
-                        res = self._rt.synthesize(
-                            SamplingRequest(
-                                text=text,
-                                ref_wav=ref_wav,
-                                style_caption=style,
-                                duration_scale=duration_scale,
-                                seed=cur_seed,
-                            )
+                        arr, sample_rate = self._infer(
+                            text=text,
+                            ref_wav=ref_wav,
+                            style=style,
+                            duration_scale=duration_scale,
+                            seed=cur_seed,
                         )
-                        arr = res.audio.detach().cpu().float().numpy()
-                        if arr.ndim == 2:
-                            arr = arr.T
-                        dur = float(arr.shape[0]) / float(res.sample_rate)
+                        dur = float(arr.shape[0]) / float(sample_rate)
                         f0_med, safe_arr, peak = measure_f0_and_normalize(
-                            arr, res.sample_rate, self._librosa, self._np
+                            arr, sample_rate, self._librosa, self._np
                         )
                         if peak < MIN_PEAK:
                             last_reason = f"too_quiet:{peak:.3f}"
@@ -1179,7 +1255,7 @@ class TTSWorker:
 
                         ensure_volume_mounted(self.cache_dir)
                         tmp_wav = wav_path.with_suffix(".tmp.wav")
-                        self._sf.write(str(tmp_wav), safe_arr, res.sample_rate)
+                        self._sf.write(str(tmp_wav), safe_arr, sample_rate)
                         os.chmod(tmp_wav, 0o600)
                         os.replace(tmp_wav, wav_path)
 
@@ -1193,7 +1269,7 @@ class TTSWorker:
                             "seed": cur_seed,
                             "model": self.model_label,
                             "duration_s": round(dur, 2),
-                            "sample_rate": res.sample_rate,
+                            "sample_rate": sample_rate,
                             "f0_med_hz": round(f0_med, 1),
                             "peak": round(peak, 3),
                             "wav": str(wav_path),

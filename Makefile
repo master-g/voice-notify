@@ -13,6 +13,9 @@ WORKER_BASE ?= /tmp/voice-notify-dev
 VENV_PY ?= python3
 TTS_MODEL ?= auto
 TTS_CODEC ?= $(BASE_DIR)/models/Semantic-DACVAE-Japanese-32dim/weights.pth
+# Runtime worker only; `make cache` always uses VENV_PY + TTS_MODEL. Point these at an mlx-audio venv + model directory for MLX.
+WORKER_VENV_PY ?= $(VENV_PY)
+WORKER_MODEL ?= $(TTS_MODEL)
 HF_HOME ?= $(HOME)/.cache/huggingface
 IDLE_UNLOAD ?= 600
 SWIFT_CACHE ?= /tmp/swift-module-cache
@@ -46,14 +49,14 @@ install-integrations: ## Symlink Pi and OMP in-process voice-notify extensions i
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
 	@if [ -z "$$VOICE_NOTIFY_VOICES_CONFIG" ] && [ -f "$(BASE_DIR)/voices.json" ]; then export VOICE_NOTIFY_VOICES_CONFIG="$(BASE_DIR)/voices.json"; fi; \
 	if [ -z "$$VOICE_NOTIFY_MODEL" ]; then export VOICE_NOTIFY_MODEL="$(BASE_DIR)/models/Irodori-TTS-v5-Small-MF/model.safetensors"; fi; \
-	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"
+	HF_HOME="$(HF_HOME)" "$(WORKER_VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(WORKER_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"
 
 install-agent: check-mount build ## Stage & validate plists offline first, then swap binaries/LaunchAgents and verify sockets
 	python3 scripts/render_plist.py config/com.local.voice-notify.plist.template "$(STAGED_PLIST)" \
 		"__PREFIX__=$(PREFIX)" "__BASE_DIR__=$(BASE_DIR)" "__HOME__=$(HOME)"
 	python3 scripts/render_plist.py config/com.local.voice-notify-tts.plist.template "$(STAGED_TTS_PLIST)" \
-		"__VENV_PY__=$(VENV_PY)" "__REPO_DIR__=$(REPO_DIR)" "__BASE_DIR__=$(BASE_DIR)" \
-		"__TTS_MODEL__=$(TTS_MODEL)" "__TTS_CODEC__=$(TTS_CODEC)" "__IDLE_UNLOAD__=$(IDLE_UNLOAD)" \
+		"__VENV_PY__=$(WORKER_VENV_PY)" "__REPO_DIR__=$(REPO_DIR)" "__BASE_DIR__=$(BASE_DIR)" \
+		"__TTS_MODEL__=$(WORKER_MODEL)" "__TTS_CODEC__=$(TTS_CODEC)" "__IDLE_UNLOAD__=$(IDLE_UNLOAD)" \
 		"__HF_HOME__=$(HF_HOME)" "__HOME__=$(HOME)"
 	plutil -lint "$(STAGED_PLIST)" "$(STAGED_TTS_PLIST)"
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify 2>/dev/null || true

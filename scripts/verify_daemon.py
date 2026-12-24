@@ -450,6 +450,49 @@ def check_worker_and_generator_unit() -> None:
         res_noref = w.synthesize({"agent": "claude", "event": "stop", "text": "テスト。"})
         assert res_noref["status"] == "error" and res_noref["error"].startswith("missing_ref_wav:"), res_noref
 
+    # A model *directory* selects the MLX backend: own module list, codec inside the directory, ref-latent files kept apart from WAVs
+    with tempfile.TemporaryDirectory(prefix="vn-mlx-") as td:
+        base = Path(td)
+        mlx_dir = base / "models" / "Irodori-mlx"
+        (mlx_dir / "dacvae").mkdir(parents=True)
+        (mlx_dir / "model.safetensors").write_bytes(b"W1")
+        mlx_ref = base / "ref.wav"
+        mlx_ref.write_bytes(b"RIFF")
+        (base / "voices.json").write_text(json.dumps({"voices": {"default": {"ref_wav": str(mlx_ref)}}}), encoding="utf-8")
+
+        def make_mlx_worker():
+            return worker_mod.TTSWorker(
+                base_dir=base,
+                sock_path=base / "tts.sock",
+                model_path=str(mlx_dir),
+                codec_path="/nonexistent/weights.pth",
+                idle_unload_sec=60.0,
+                preload=False,
+                init_storage=True,
+            )
+
+        w = make_mlx_worker()
+        problems = w._synth_problems()
+        assert w.model_label == "Irodori-mlx/model.safetensors", w.model_label
+        assert "missing_model" not in problems and "missing_codec" in problems, problems
+        assert not {"missing_module:torch", "missing_module:irodori_tts"} & set(problems), problems
+        (mlx_dir / "dacvae" / "model.safetensors").write_bytes(b"C1")
+        assert "missing_codec" not in w._synth_problems()
+
+        # In-place weight replacement must change the runtime cache identity
+        old_model_id = w.model_id
+        (mlx_dir / "model.safetensors").write_bytes(b"W2-longer")
+        w = make_mlx_worker()
+        assert w.model_id != old_model_id
+
+        # Encoded reference is keyed by reference + codec content and survives startup reconciliation
+        lat = w._ref_latent_path(str(mlx_ref))
+        assert lat.parent == w.cache_dir and lat.suffix == ".npy"
+        lat.write_bytes(b"LATENT")
+        assert make_mlx_worker()._ref_latent_path(str(mlx_ref)) == lat and lat.exists()
+        mlx_ref.write_bytes(b"RIFF-changed")
+        assert w._ref_latent_path(str(mlx_ref)) != lat
+
     # Immutable generation publish leaves previous manifest & WAVs completely intact on mid-batch failure
     with tempfile.TemporaryDirectory(prefix="vn-m7-") as td:
         cdir = Path(td) / "cache"

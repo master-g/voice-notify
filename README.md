@@ -34,7 +34,7 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
    ├── Priority queue (permission > needs_input/error > stop) & dedup w/ rollback
    ├── CoreAudio Gate #1 (pre-synth): headphone transport + fail-closed mic_state == idle
    ├── Tier 1 (static event)  ──▶ manifest.json multi-variant pool (0 GPU, 0 cold start)
-   ├── Tier 2 (dynamic/miss)  ──▶ tts.sock (0600) ──▶ tts_worker.py (Irodori-TTS v5 on MPS)
+   ├── Tier 2 (dynamic/miss)  ──▶ tts.sock (0600) ──▶ tts_worker.py (Irodori-TTS v5, MPS or MLX)
    │                                                    ├── Strict schema & tag-strip defense
    │                                                    ├── F0 >= 200 Hz + peak QA gate
    │                                                    ├── Managed-path LRU disk cache
@@ -66,6 +66,7 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
 - **macOS on Apple Silicon** with Xcode Command Line Tools (`swiftc`).
 - **Python 3.10+** (standard library is enough for `make test` and `scripts/check_sockets.py`).
 - **For TTS synthesis (`make cache` / `tts_worker.py`)**: A dedicated Python virtualenv with [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS), PyTorch (MPS), `librosa`, `soundfile`, `torchaudio`, plus local weights for [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) and [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (plus any Hugging Face tokenizer/config files cached under `HF_HOME`, since `tts_worker.py` defaults to `HF_HUB_OFFLINE=1`).
+- **Optional, lighter runtime worker**: a second virtualenv with `mlx-audio==0.6.13`, `librosa`, and `soundfile`, plus a local copy of [mlx-community/Irodori-TTS-v5-Small-MF-8bit](https://huggingface.co/mlx-community/Irodori-TTS-v5-Small-MF-8bit). See [MLX runtime worker](#optional-mlx-runtime-worker).
 
 ### 1. Build & Run Self-Tests (No GPU or Audio Required)
 
@@ -94,6 +95,17 @@ TTS_MODEL := /path/to/Irodori-TTS-v5-Small-MF/model.safetensors
 TTS_CODEC := /path/to/Semantic-DACVAE-Japanese-32dim/weights.pth
 HF_HOME := /path/to/hf-cache
 ```
+
+#### Optional: MLX runtime worker
+
+`make cache` always uses `VENV_PY` + `TTS_MODEL` (PyTorch). The runtime worker can use a different model: when its model path is a *directory*, `tts_worker.py` loads it with `mlx-audio` instead of PyTorch.
+
+```makefile
+WORKER_VENV_PY := /path/to/mlx-venv/bin/python
+WORKER_MODEL := /path/to/Irodori-TTS-v5-Small-MF-8bit   # directory, not a file
+```
+
+Measured on an M5 with 32 GB (24 Japanese phrases, 3 runs each): peak memory 5.3 GB instead of 9.4 GB, first clip after a cold start in 5-13 s instead of 26-33 s, and similar warm latency (median 0.85 s vs 0.76 s). In a 10-clip blind test one listener preferred the PyTorch model 6 times and the 8-bit model 3 times. The encoded reference is stored as `cache/runtime/ref-*.npy`; the very first synthesis for a voice uses more memory and time to create it.
 
 ### 3. Pre-generate the Static Clip Pool & Install LaunchAgents
 
