@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/audio-probe",
+    "crates/playback-probe",
+    "crates/ipc-probe",
+    "crates/hook-spike",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

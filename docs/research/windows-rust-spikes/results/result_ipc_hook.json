@@ -1,0 +1,297 @@
+{
+  "spike_3_ipc": {
+    "pipe_name": "\\\\.\\pipe\\vn-spike-18344",
+    "sock_path": "<TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock",
+    "afunix_refuses_regular_file": {
+      "exit_code": 1,
+      "file_preserved": true,
+      "stderr": "ipc-probe error: Refusing to unlink non-socket regular file: <TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock"
+    },
+    "pipe_ready": "READY pipe \\\\.\\pipe\\vn-spike-18344 sid=S-1-5-21-<REDACTED>",
+    "afunix_ready": "READY afunix <TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock sid=S-1-5-21-<REDACTED>",
+    "pipe_first_instance_blocks_duplicate": {
+      "exit_code": 1,
+      "stderr": "ipc-probe error: CreateNamedPipeW failed: WIN32_ERROR(5)"
+    },
+    "afunix_icacls": "<TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock <HOST>\\<USER>:(F)\n\nSuccessfully processed 1 files; Failed processing 0 files",
+    "pipe_sddl_check": {
+      "rc": 0,
+      "stdout": "",
+      "stderr": "Get-Acl : Cannot find path '\\\\.\\pipe\\vn-spike-18344' because it does not exist.\nAt line:1 char:2\n+ (Get-Acl -Path '\\\\.\\pipe\\vn-spike-18344').Sddl\n+  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n    + CategoryInfo          : ObjectNotFound: (:) [Get-Acl], ItemNotFoundException\n    + FullyQualifiedErrorId : GetAcl_PathNotFound_Exception,Microsoft.PowerShell.Commands.GetAclCommand"
+    },
+    "python_pipe": {
+      "ok": true,
+      "ping": "{\"status\":\"ok\",\"count\":0}",
+      "oversize": "{\"status\":\"frame_too_large\"}"
+    },
+    "python_afunix": {
+      "has_AF_UNIX": false,
+      "ok": false,
+      "error": "Python socket.AF_UNIX is NOT available on this Windows build"
+    },
+    "node_pipe": {
+      "getuid_type": "undefined",
+      "connect_ok": true,
+      "reply": "{\"status\":\"enqueued\",\"count\":1}"
+    },
+    "node_afunix": {
+      "getuid_type": "undefined",
+      "lstat_ok": false,
+      "lstat_err": "Error: EACCES: permission denied, lstat '<TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock'",
+      "connect_ok": false,
+      "err": "Error: connect EACCES <TEMP>\u000bn-win-spike-<REDACTED>\\vn-spike.sock"
+    },
+    "after_hard_kill": {
+      "afunix_stale_file_remains": true,
+      "pipe_rebind_ok": true,
+      "afunix_rebind_ok": true
+    }
+  },
+  "spike_4_hook": {
+    "binary_sizes_kb": {
+      "hook_spike_exe": 211.5,
+      "ipc_probe_exe": 201.5
+    },
+    "cold_first_run": {
+      "rc": 0,
+      "stdout": "{}",
+      "wall_ms": 17.39210000005187,
+      "stdin_ms": 0.082,
+      "ipc_ms": 0.265,
+      "in_proc_ms": 0.384,
+      "sent": true
+    },
+    "warm_20_interleaved": {
+      "pipe_peek": {
+        "total": 20,
+        "ok_count": 20,
+        "wall": {
+          "n": 20,
+          "min_ms": 12.31,
+          "p50_ms": 13.07,
+          "p95_ms": 14.65,
+          "max_ms": 14.65,
+          "mean_ms": 13.18
+        },
+        "in_proc": {
+          "n": 20,
+          "min_ms": 0.26,
+          "p50_ms": 0.3,
+          "p95_ms": 0.35,
+          "max_ms": 0.35,
+          "mean_ms": 0.3
+        },
+        "stdin": {
+          "n": 20,
+          "min_ms": 0.05,
+          "p50_ms": 0.05,
+          "p95_ms": 0.06,
+          "max_ms": 0.06,
+          "mean_ms": 0.05
+        },
+        "ipc": {
+          "n": 20,
+          "min_ms": 0.19,
+          "p50_ms": 0.22,
+          "p95_ms": 0.26,
+          "max_ms": 0.26,
+          "mean_ms": 0.22
+        },
+        "spawn_plus_teardown": {
+          "n": 20,
+          "min_ms": 11.97,
+          "p50_ms": 12.76,
+          "p95_ms": 14.32,
+          "max_ms": 14.32,
+          "mean_ms": 12.88
+        }
+      },
+      "pipe_thread": {
+        "total": 20,
+        "ok_count": 20,
+        "wall": {
+          "n": 20,
+          "min_ms": 12.56,
+          "p50_ms": 13.04,
+          "p95_ms": 14.66,
+          "max_ms": 14.66,
+          "mean_ms": 13.21
+        },
+        "in_proc": {
+          "n": 20,
+          "min_ms": 0.36,
+          "p50_ms": 0.45,
+          "p95_ms": 0.55,
+          "max_ms": 0.55,
+          "mean_ms": 0.45
+        },
+        "stdin": {
+          "n": 20,
+          "min_ms": 0.17,
+          "p50_ms": 0.2,
+          "p95_ms": 0.26,
+          "max_ms": 0.26,
+          "mean_ms": 0.2
+        },
+        "ipc": {
+          "n": 20,
+          "min_ms": 0.17,
+          "p50_ms": 0.21,
+          "p95_ms": 0.28,
+          "max_ms": 0.28,
+          "mean_ms": 0.22
+        },
+        "spawn_plus_teardown": {
+          "n": 20,
+          "min_ms": 12.15,
+          "p50_ms": 12.59,
+          "p95_ms": 14.17,
+          "max_ms": 14.17,
+          "mean_ms": 12.77
+        }
+      },
+      "afunix_peek": {
+        "total": 20,
+        "ok_count": 20,
+        "wall": {
+          "n": 20,
+          "min_ms": 17.05,
+          "p50_ms": 17.43,
+          "p95_ms": 18.47,
+          "max_ms": 18.47,
+          "mean_ms": 17.55
+        },
+        "in_proc": {
+          "n": 20,
+          "min_ms": 4.49,
+          "p50_ms": 4.86,
+          "p95_ms": 5.13,
+          "max_ms": 5.13,
+          "mean_ms": 4.83
+        },
+        "stdin": {
+          "n": 20,
+          "min_ms": 0.05,
+          "p50_ms": 0.05,
+          "p95_ms": 0.07,
+          "max_ms": 0.07,
+          "mean_ms": 0.05
+        },
+        "ipc": {
+          "n": 20,
+          "min_ms": 4.41,
+          "p50_ms": 4.78,
+          "p95_ms": 5.05,
+          "max_ms": 5.05,
+          "mean_ms": 4.75
+        },
+        "spawn_plus_teardown": {
+          "n": 20,
+          "min_ms": 12.07,
+          "p50_ms": 12.69,
+          "p95_ms": 13.79,
+          "max_ms": 13.79,
+          "mean_ms": 12.72
+        }
+      },
+      "server_counts": {
+        "pipe_received": 41,
+        "pipe_expected": 41,
+        "afunix_received": 20,
+        "afunix_expected": 20
+      }
+    },
+    "hanging_stdin_10_interleaved": {
+      "peek": {
+        "total": 10,
+        "timeouts": 0,
+        "ok_count": 10,
+        "sent_count": 10,
+        "wall": {
+          "n": 10,
+          "min_ms": 52.37,
+          "p50_ms": 53.48,
+          "p95_ms": 60.17,
+          "max_ms": 60.17,
+          "mean_ms": 53.9
+        }
+      },
+      "thread_normal_return": {
+        "total": 10,
+        "timeouts": 0,
+        "ok_count": 10,
+        "sent_count": 10,
+        "wall": {
+          "n": 10,
+          "min_ms": 56.3,
+          "p50_ms": 62.65,
+          "p95_ms": 69.1,
+          "max_ms": 69.1,
+          "mean_ms": 63.32
+        }
+      },
+      "thread_exit_process": {
+        "total": 10,
+        "timeouts": 0,
+        "ok_count": 10,
+        "sent_count": 10,
+        "wall": {
+          "n": 10,
+          "min_ms": 53.78,
+          "p50_ms": 57.88,
+          "p95_ms": 60.05,
+          "max_ms": 60.05,
+          "mean_ms": 57.49
+        }
+      }
+    },
+    "concurrent_10_hooks_pipe_peek": {
+      "summary": {
+        "total": 10,
+        "ok_count": 10,
+        "wall": {
+          "n": 10,
+          "min_ms": 17.41,
+          "p50_ms": 27.62,
+          "p95_ms": 37.36,
+          "max_ms": 37.36,
+          "mean_ms": 27.17
+        },
+        "in_proc": {
+          "n": 10,
+          "min_ms": 0.27,
+          "p50_ms": 0.31,
+          "p95_ms": 0.37,
+          "max_ms": 0.37,
+          "mean_ms": 0.31
+        },
+        "stdin": {
+          "n": 10,
+          "min_ms": 0.04,
+          "p50_ms": 0.05,
+          "p95_ms": 0.07,
+          "max_ms": 0.07,
+          "mean_ms": 0.05
+        },
+        "ipc": {
+          "n": 10,
+          "min_ms": 0.2,
+          "p50_ms": 0.22,
+          "p95_ms": 0.28,
+          "max_ms": 0.28,
+          "mean_ms": 0.23
+        },
+        "spawn_plus_teardown": {
+          "n": 10,
+          "min_ms": 17.06,
+          "p50_ms": 27.34,
+          "p95_ms": 37.05,
+          "max_ms": 37.05,
+          "mean_ms": 26.87
+        }
+      },
+      "server_delta": 10,
+      "expected_delta": 10
+    }
+  }
+}

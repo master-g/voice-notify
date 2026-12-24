@@ -1,0 +1,224 @@
+{
+  "capture_endpoints": [],
+  "historical_capture_endpoints": [
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "capture_unplugged_or_disabled",
+      "form_factor_name": "EndpointFormFactor(4)",
+      "form_factor_raw": 4,
+      "friendly_name": "麦克风 (Realtek(R) Audio)",
+      "id": "{0.0.1.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "Realtek(R) Audio",
+      "is_default_comms": false,
+      "is_default_console": false,
+      "jacks": [
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 2,
+          "is_connected": false,
+          "port_connection": 0
+        }
+      ],
+      "jacks_error": null
+    },
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "capture_unplugged_or_disabled",
+      "form_factor_name": "EndpointFormFactor(2)",
+      "form_factor_raw": 2,
+      "friendly_name": "线路输入 (Realtek(R) Audio)",
+      "id": "{0.0.1.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "Realtek(R) Audio",
+      "is_default_comms": false,
+      "is_default_console": false,
+      "jacks": [
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 1,
+          "is_connected": false,
+          "port_connection": 0
+        }
+      ],
+      "jacks_error": null
+    },
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "capture_unplugged_or_disabled",
+      "form_factor_name": "EndpointFormFactor(10)",
+      "form_factor_raw": 10,
+      "friendly_name": "立体声混音 (Realtek(R) Audio)",
+      "id": "{0.0.1.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "Realtek(R) Audio",
+      "is_default_comms": false,
+      "is_default_console": false,
+      "jacks": [
+        {
+          "connection_type": 0,
+          "gen_location": 0,
+          "geo_location": 14,
+          "is_connected": true,
+          "port_connection": 1
+        }
+      ],
+      "jacks_error": null
+    }
+  ],
+  "historical_render_endpoints": [
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "render_unplugged_or_disabled",
+      "form_factor_name": "EndpointFormFactor(3)",
+      "form_factor_raw": 3,
+      "friendly_name": "Realtek HD Audio 2nd output (Realtek(R) Audio)",
+      "id": "{0.0.0.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "Realtek(R) Audio",
+      "is_default_comms": false,
+      "is_default_console": false,
+      "jacks": [
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 2,
+          "is_connected": false,
+          "port_connection": 0
+        }
+      ],
+      "jacks_error": null
+    },
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "render_unplugged_or_disabled",
+      "form_factor_name": "EndpointFormFactor(1)",
+      "form_factor_raw": 1,
+      "friendly_name": "扬声器 (Realtek(R) Audio)",
+      "id": "{0.0.0.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "Realtek(R) Audio",
+      "is_default_comms": false,
+      "is_default_console": false,
+      "jacks": [
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 1,
+          "is_connected": false,
+          "port_connection": 0
+        },
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 1,
+          "is_connected": false,
+          "port_connection": 0
+        },
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 1,
+          "is_connected": false,
+          "port_connection": 0
+        },
+        {
+          "connection_type": 1,
+          "gen_location": 0,
+          "geo_location": 1,
+          "is_connected": false,
+          "port_connection": 0
+        }
+      ],
+      "jacks_error": null
+    }
+  ],
+  "latency_us": {
+    "method_a": {
+      "errors": 30,
+      "stats": {
+        "max_us": 4820,
+        "min_us": 3923,
+        "p50_us": 4109,
+        "p95_us": 4804,
+        "runs": 30
+      }
+    },
+    "method_b": {
+      "errors": 0,
+      "stats": {
+        "max_us": 13050,
+        "min_us": 10380,
+        "p50_us": 11013,
+        "p95_us": 12669,
+        "runs": 30
+      }
+    },
+    "method_b_fast": {
+      "errors": 0,
+      "stats": {
+        "max_us": 3386,
+        "min_us": 2696,
+        "p50_us": 2829,
+        "p95_us": 3350,
+        "runs": 30
+      }
+    },
+    "method_c": {
+      "errors": 0,
+      "stats": {
+        "max_us": 2809,
+        "min_us": 2170,
+        "p50_us": 2251,
+        "p95_us": 2669,
+        "runs": 30
+      }
+    }
+  },
+  "method_a_default_capture_sessions": {
+    "error": "GetDefaultAudioEndpoint(eCapture,eConsole): 找不到元素。 (0x80070490)",
+    "ok": false
+  },
+  "method_b_all_capture_sessions": {
+    "busy": false,
+    "ok": true,
+    "session_count": 0,
+    "sessions": []
+  },
+  "method_c_consent_store_reg": {
+    "active_entries": [],
+    "busy": false,
+    "ok": true
+  },
+  "privacy_light_check": {
+    "active_reg_entries_after": 0,
+    "active_reg_entries_before": 0,
+    "probe_left_trace": false
+  },
+  "render_endpoints": [
+    {
+      "enumerator_name": "HDAUDIO",
+      "flow": "render",
+      "form_factor_name": "EndpointFormFactor(9)",
+      "form_factor_raw": 9,
+      "friendly_name": "PHL275M1RZPRO (NVIDIA High Definition Audio)",
+      "id": "{0.0.0.00000000}.{<REDACTED-GUID>}",
+      "instance_id": "",
+      "interface_name": "NVIDIA High Definition Audio",
+      "is_default_comms": true,
+      "is_default_console": true,
+      "jacks": [
+        {
+          "connection_type": 6,
+          "gen_location": 0,
+          "geo_location": 11,
+          "is_connected": true,
+          "port_connection": 0
+        }
+      ],
+      "jacks_error": null
+    }
+  ]
+}
