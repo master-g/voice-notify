@@ -77,7 +77,7 @@ private func basename(_ path: String) -> String {
 }
 
 /// Bounded non-blocking stdin read capped by a monotonic deadline so an unclosed pipe never stalls the hook.
-private func readBoundedStdin(maxBytes: Int = 262_144, deadline: TimeInterval) -> Data {
+private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval) -> Data {
     let origFlags = fcntl(STDIN_FILENO, F_GETFL, 0)
     if origFlags >= 0 {
         _ = fcntl(STDIN_FILENO, F_SETFL, origFlags | O_NONBLOCK)
@@ -89,7 +89,7 @@ private func readBoundedStdin(maxBytes: Int = 262_144, deadline: TimeInterval) -
     }
 
     var out = Data()
-    var buf = [UInt8](repeating: 0, count: 8192)
+    var buf = [UInt8](repeating: 0, count: 65_536)
     while out.count < maxBytes {
         let remaining = deadline - monotonicNow()
         if remaining <= 0 { break }

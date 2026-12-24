@@ -656,7 +656,8 @@ final class VoiceNotifyDaemon {
             fh.write((line + "\n").data(using: .utf8)!)
             try? fh.close()
         } else {
-            try? (line + "\n").write(to: url, atomically: true, encoding: .utf8)
+            // Session IDs and device names are private: owner-only, like cache/runtime/index.json.
+            FileManager.default.createFile(atPath: logPath, contents: Data((line + "\n").utf8), attributes: [.posixPermissions: 0o600])
         }
     }
 
@@ -1325,6 +1326,7 @@ final class VoiceNotifyDaemon {
         try acquireInstanceLock()
         defer { cleanupSocketAndLock() }
 
+        for path in [logPath, logPath + ".1"] { chmod(path, 0o600) } // tighten logs from older versions
         loadManifestIfNeeded(force: true)
         _ = checkRoute() // Warm up CoreAudio handle before accepting connections
         try safeUnlinkSocketIfMatch(path: sockPath, expectedDev: nil, expectedIno: nil)

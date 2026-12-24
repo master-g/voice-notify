@@ -98,7 +98,7 @@ HF_HOME := /path/to/hf-cache
 ### 3. Pre-generate the Static Clip Pool & Install LaunchAgents
 
 ```bash
-make cache          # Generates 100 harness-specific Japanese variants atomically
+make cache          # Generates 160 harness-specific Japanese variants atomically
 make install-agent  # Installs binaries to ~/.local/bin, renders LaunchAgents, and pings both sockets
 make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio route gate
 ```

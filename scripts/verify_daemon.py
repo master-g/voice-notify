@@ -1124,6 +1124,14 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
                 desc="agy --event override",
             )
 
+            # 3.18b Hook payload above 256 KB (no --event) is still parsed and delivered
+            subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run"],
+                input=json.dumps({"hook_event_name": "Stop", "session_id": "big-1", "pad": "x" * 600_000}).encode("utf-8"),
+            )
+            wait_for_log(log_path, lambda rs: any(r.get("session") == "big-1" and r.get("action") == "dry_run_play" for r in rs), desc="large hook payload")
+            assert (os.stat(log_path).st_mode & 0o777) == 0o600, "daemon.jsonl must be 0600"
+
             # 3.19 Missing notify.sock fail-safe for agy
             t0_m = time.perf_counter()
             out_miss = subprocess.check_output(
