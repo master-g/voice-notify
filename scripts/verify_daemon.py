@@ -935,6 +935,12 @@ await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "e
 await piBus.emit("agent_settled", {{}}, tuiCtx("pi-ok"));
 await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "error", errorMessage: "rate_limit" }}] }}, tuiCtx("pi-err"));
 await piBus.emit("agent_settled", {{}}, tuiCtx("pi-err"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "aborted" }}] }}, tuiCtx("pi-abort-msg"));
+await piBus.emit("agent_settled", {{}}, tuiCtx("pi-abort-msg"));
+await piBus.emit("agent_end", {{ messages: [] }}, tuiCtx("pi-abort-flag"));
+await piBus.emit("agent_settled", {{ aborted: true }}, tuiCtx("pi-abort-flag"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "stop" }}] }}, tuiCtx("pi-after-abort"));
+await piBus.emit("agent_settled", {{ aborted: false }}, tuiCtx("pi-after-abort"));
 await piBus.emit("tool_execution_start", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
 await piBus.emit("tool_execution_end", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
 await piBus.emit("ui_prompt_start", {{ kind: "confirm", title: "Allow?" }}, tuiCtx("pi-perm"));
@@ -970,6 +976,7 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
                         for sid, ag, ev in (
                             ("pi-ok", "pi", "stop"),
                             ("pi-err", "pi", "error"),
+                            ("pi-after-abort", "pi", "stop"),
                             ("pi-ask", "pi", "needs_input"),
                             ("pi-perm", "pi", "permission_prompt"),
                             ("pi-plan", "pi", "needs_input"),
@@ -983,7 +990,7 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
                     timeout=4.0,
                     desc="Pi & OMP TypeScript extensions end-to-end delivery",
                 )
-                for suppressed_ext_sid in ("pi-headless", "pi-child", "omp-sub"):
+                for suppressed_ext_sid in ("pi-headless", "pi-child", "pi-abort-msg", "pi-abort-flag", "omp-sub"):
                     assert not any(r.get("session") == suppressed_ext_sid for r in ext_rows), f"Suppressed extension session leaked: {suppressed_ext_sid}"
 
             # 3.13 10 concurrent hooks via ThreadPoolExecutor

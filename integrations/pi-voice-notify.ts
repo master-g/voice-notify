@@ -182,6 +182,7 @@ function shouldSuppress(ctx: Record<string, unknown>): boolean {
 
 export default function voiceNotifyPi(pi: PiLikeAPI): void {
   let lastStopError = ""
+  let lastAborted = false
   const pendingQuestions = new Set<string>()
   let pendingPlan = false
 
@@ -196,6 +197,7 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
 
   pi.on("agent_end", (event) => {
     lastStopError = ""
+    lastAborted = false
     const ev = asRecord(event)
     const messages = Array.isArray(ev.messages) ? ev.messages : []
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -204,6 +206,7 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
         if (msg.stopReason === "error") {
           lastStopError = firstString(msg.errorMessage, "error")
         }
+        lastAborted = msg.stopReason === "aborted"
         break
       }
     }
@@ -213,8 +216,11 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
     const err = lastStopError
+    const aborted = ev.aborted === true || lastAborted
     lastStopError = ""
-    if (shouldSuppress(cx)) return
+    lastAborted = false
+    // The user cancelled the run (Esc): nothing completed, so stay silent.
+    if (aborted || shouldSuppress(cx)) return
     sendToDaemon({
       agent: AGENT_NAME,
       event: err ? "error" : "stop",
