@@ -191,6 +191,8 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 #### Optional: spoken summaries (`integrations/claude-voice-summary`)
 
+> Experimental and on hold: long realtime clips had audible artifacts and took several seconds to start. See the [realtime TTS research notes](./docs/research/realtime-tts.md) (Chinese).
+
 A Claude Code mod that replaces the generic clip with a short Japanese summary of what Claude finished, asked, or needs permission for. It calls Claude Haiku 5.5 through the session's own login (no API key; usage counts toward that session), then speaks the whole text in one synthesis via `voice-notify-hook --text`.
 
 ```bash
