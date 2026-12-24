@@ -532,6 +532,7 @@ struct QueuedEvent {
     let event: String
     let session: String
     let dedupKey: String
+    let genericDedupKey: String?
     let priority: Int
     let project: String?
     let tool: String?
@@ -888,10 +889,15 @@ final class VoiceNotifyDaemon {
         let now = monotonicNow()
         let prio = eventPriority(event)
         let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(tool ?? "")|\(text ?? "")"
+        // Claude follows PermissionRequest (has tool_name) with a Notification that has none. Remember a
+        // tool-less key too, so that follow-up counts as a duplicate while distinct tools stay separate.
+        let isPermission = event == "permission_prompt" || event == "permission_request"
+        let genericKey: String? = isPermission && (text ?? "").isEmpty ? "\(agent)|\(session)|permission" : nil
+        let lookupKey = (tool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
         let window = dedupWindow(for: event)
 
         cond.lock()
-        if let last = recentKeys[dedupKey], now - last < window {
+        if let last = recentKeys[lookupKey], now - last < window {
             cond.unlock()
             logAsync(["action": "dedup_dropped", "agent": agent, "ev": event, "session": session])
             return "{\"status\":\"dedup_dropped\"}\n"
@@ -902,6 +908,7 @@ final class VoiceNotifyDaemon {
             event: event,
             session: session,
             dedupKey: dedupKey,
+            genericDedupKey: genericKey,
             priority: prio,
             project: project,
             tool: tool,
@@ -921,8 +928,8 @@ final class VoiceNotifyDaemon {
                 if item.priority >= victim.priority {
                     queue.remove(at: victimIdx)
                     // Roll back evicted item's dedup entry so a retry isn't silently swallowed.
-                    if recentKeys[victim.dedupKey] == victim.enqueuedAt {
-                        recentKeys.removeValue(forKey: victim.dedupKey)
+                    for key in [victim.dedupKey, victim.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == victim.enqueuedAt {
+                        recentKeys.removeValue(forKey: key)
                     }
                     logAsync([
                         "action": "overflow_dropped",
@@ -950,6 +957,7 @@ final class VoiceNotifyDaemon {
 
         pruneRecentKeysLocked(now: now)
         recentKeys[dedupKey] = now
+        if let genericKey = genericKey { recentKeys[genericKey] = now }
         cond.signal()
         cond.unlock()
         return "{\"status\":\"enqueued\"}\n"

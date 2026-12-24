@@ -781,6 +781,18 @@ def main() -> None:
             assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "dedup_dropped"
             assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Edit", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
 
+            # 3.6b PermissionRequest (with tool) followed by a tool-less Notification is one alert
+            perm = {"agent": "claude", "event": "permission_prompt", "sim_route": "airpods_ok", "dry_run": True}
+            assert send_uds(sock, {**perm, "session": "ctx1", "project": "demo", "tool": "Bash"})["status"] == "enqueued"
+            assert send_uds(sock, {**perm, "session": "ctx1", "project": "demo"})["status"] == "dedup_dropped"
+            assert send_uds(sock, {**perm, "session": "ctx1", "project": "demo", "tool": "Edit"})["status"] == "enqueued"
+            assert send_uds(sock, {**perm, "session": "ctx2", "project": "demo"})["status"] == "enqueued"
+            wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "dry_run_play" and r.get("session") in ("ctx1", "ctx2")) == 3,
+                desc="context permission dedup",
+            )
+
             # 3.7 Post-synthesis route race guard
             assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "race1", "sim_route": "airpods_ok", "sim_route_post": "speakers", "dry_run": True})["status"] == "enqueued"
             wait_for_log(
