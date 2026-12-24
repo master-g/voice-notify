@@ -1081,7 +1081,9 @@ final class VoiceNotifyDaemon {
                 }
                 nextRouteCheck = now + 0.06
             }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.025))
+            // This thread's run loop has no sources, so RunLoop.run would return at once and spin.
+            // Delegate callbacks arrive on the main run loop driven by start().
+            usleep(25_000)
         }
 
         // Allow AVAudioPlayerDelegate callback on RunLoop.main to settle (MEDIUM-06).
