@@ -1,4 +1,4 @@
-.PHONY: help build cache worker install-agent restart status stop check-route test check-mount
+.PHONY: help build cache cache-incremental worker install-agent install-integrations restart status stop check-route test check-mount
 
 -include local.mk
 
@@ -33,6 +33,15 @@ build: ## Compile native Swift daemon (voice-notifyd) and hook client (voice-not
 
 cache: check-mount ## Pre-generate Japanese clip pool into an immutable generation directory (F0 >= 200 Hz)
 	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/generate_cache.py --base-dir "$(BASE_DIR)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)"
+
+cache-incremental: check-mount ## Reuse verified clips from manifest.json and synthesize only new/changed variants
+	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/generate_cache.py --base-dir "$(BASE_DIR)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)" --reuse-existing
+
+install-integrations: ## Symlink Pi and OMP in-process voice-notify extensions into ~/.pi and ~/.omp
+	mkdir -p "$(HOME)/.pi/agent/extensions" "$(HOME)/.omp/agent/extensions"
+	ln -sfn "$(REPO_DIR)/integrations/pi-voice-notify.ts" "$(HOME)/.pi/agent/extensions/voice-notify.ts"
+	ln -sfn "$(REPO_DIR)/integrations/omp-voice-notify.ts" "$(HOME)/.omp/agent/extensions/voice-notify.ts"
+	@echo "[OK] Linked Pi and OMP extensions"
 
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
 	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"

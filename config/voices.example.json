@@ -4,6 +4,8 @@
     "claude": "default",
     "agy": "default",
     "codex": "default",
+    "pi": "default",
+    "omp": "default",
     "herdr": "default"
   },
   "voices": {

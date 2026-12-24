@@ -113,6 +113,11 @@ def main() -> None:
     p.add_argument("--codec", default=None)
     p.add_argument("--voice", default=None, help="Optional voice profile override defined in voices.json")
     p.add_argument("--seed", type=int, default=None, help="Optional global base seed override (defaults to profile seed)")
+    p.add_argument(
+        "--reuse-existing",
+        action="store_true",
+        help="Reuse matching verified WAVs from existing manifest.json into the new immutable generation directory",
+    )
     args = p.parse_args()
 
     base_dir = args.base_dir or default_base_dir()
@@ -134,32 +139,81 @@ def main() -> None:
     codec = args.codec or default_codec_path(base_dir)
     model_label = Path(ckpt).parent.name + "/" + Path(ckpt).name
 
-    t0 = time.perf_counter()
-    print(f"[cache] Loading {model_label} on MPS (fp32)...", flush=True)
-    rt = InferenceRuntime.from_key(
-        RuntimeKey(
-            checkpoint=ckpt,
-            codec_repo=codec,
-            model_device="mps",
-            codec_device="mps",
-            model_precision="fp32",
-            codec_precision="fp32",
-        )
-    )
-    print(f"[cache] Loaded in {time.perf_counter() - t0:.2f}s (is_meanflow={rt.is_meanflow})", flush=True)
+    existing_manifest: dict[str, dict] = {}
+    if args.reuse_existing:
+        mpath = cache_dir / "manifest.json"
+        if mpath.is_file():
+            try:
+                loaded = json.loads(mpath.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing_manifest = loaded
+            except Exception:
+                existing_manifest = {}
 
     total_target = sum(len(vs) for vs in PHRASE_VARIANTS.values())
+    rt_holder: list = []
+
+    def _get_runtime():
+        if not rt_holder:
+            t0 = time.perf_counter()
+            print(f"[cache] Loading {model_label} on MPS (fp32)...", flush=True)
+            rt_obj = InferenceRuntime.from_key(
+                RuntimeKey(
+                    checkpoint=ckpt,
+                    codec_repo=codec,
+                    model_device="mps",
+                    codec_device="mps",
+                    model_precision="fp32",
+                    codec_precision="fp32",
+                )
+            )
+            print(f"[cache] Loaded in {time.perf_counter() - t0:.2f}s (is_meanflow={rt_obj.is_meanflow})", flush=True)
+            rt_holder.append(rt_obj)
+        return rt_holder[0]
+
+    def _can_reuse(entry: dict | None, *, voice: str, text: str, duration_scale: float) -> Path | None:
+        if not isinstance(entry, dict):
+            return None
+        if entry.get("voice") != voice or entry.get("text") != text:
+            return None
+        if entry.get("model") != model_label:
+            return None
+        if round(float(entry.get("duration_scale", 1.0)), 3) != round(float(duration_scale), 3):
+            return None
+        if float(entry.get("f0_med_hz", 0.0)) < MIN_F0_HZ:
+            return None
+        src = Path(str(entry.get("wav") or ""))
+        return src if src.is_file() else None
 
     def _build_all(gen_dir: Path) -> dict[str, dict]:
         manifest: dict[str, dict] = {}
         done = 0
+        reused = 0
         for (agent, event), phrases in PHRASE_VARIANTS.items():
             prof = voice_cfg.resolve_voice(agent, requested=args.voice)
             assert prof is not None
             base_seed = args.seed if args.seed is not None else prof.seed
 
             for v_idx, raw_text in enumerate(phrases):
+                entry_key = f"{agent}:{event}#{v_idx}"
                 out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
+
+                src_wav = _can_reuse(
+                    existing_manifest.get(entry_key),
+                    voice=prof.name,
+                    text=raw_text,
+                    duration_scale=prof.duration_scale,
+                )
+                if src_wav is not None:
+                    shutil.copy2(src_wav, out_wav)
+                    cloned = dict(existing_manifest[entry_key])
+                    cloned["wav"] = str(out_wav)
+                    manifest[entry_key] = cloned
+                    done += 1
+                    reused += 1
+                    continue
+
+                rt = _get_runtime()
                 tmp_wav = out_wav.with_suffix(".tmp.wav")
                 passed = False
 
@@ -182,7 +236,7 @@ def main() -> None:
                     if peak >= MIN_PEAK and f0_med >= MIN_F0_HZ and 0.4 <= dur <= 12.0:
                         sf.write(str(tmp_wav), safe_arr, res.sample_rate)
                         os.replace(tmp_wav, out_wav)
-                        manifest[f"{agent}:{event}#{v_idx}"] = {
+                        manifest[entry_key] = {
                             "agent": agent,
                             "event": event,
                             "variant": v_idx,
@@ -200,17 +254,19 @@ def main() -> None:
                         }
                         done += 1
                         print(
-                            f"[OK {done:3d}/{total_target}] {agent}:{event}#{v_idx} ({prof.name}) | {dur:.2f}s | F0={f0_med:.1f}Hz | peak={peak:.3f} | {raw_text}",
+                            f"[OK {done:3d}/{total_target}] {entry_key} ({prof.name}) | {dur:.2f}s | F0={f0_med:.1f}Hz | peak={peak:.3f} | {raw_text}",
                             flush=True,
                         )
                         passed = True
                         break
                     print(
-                        f"[RETRY] {agent}:{event}#{v_idx} seed={seed} rejected (F0={f0_med:.1f}Hz, dur={dur:.2f}s, peak={peak:.3f})",
+                        f"[RETRY] {entry_key} seed={seed} rejected (F0={f0_med:.1f}Hz, dur={dur:.2f}s, peak={peak:.3f})",
                         flush=True,
                     )
                 if not passed:
-                    raise RuntimeError(f"Failed QA gate for {agent}:{event}#{v_idx} after 4 attempts!")
+                    raise RuntimeError(f"Failed QA gate for {entry_key} after 4 attempts!")
+        if reused:
+            print(f"[cache] Reused {reused} verified clips + synthesized {done - reused} new clips", flush=True)
         return manifest
 
     manifest_path = publish_generation(cache_dir, _build_all)

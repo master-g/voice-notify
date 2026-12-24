@@ -223,11 +223,33 @@ private func mapClaudeEvent(_ json: [String: Any]) -> String? {
         case "StopFailure", "PermissionDenied": return "error"
         case "PermissionRequest": return "permission_prompt"
         case "Elicitation": return "needs_input"
+        case "PreToolUse":
+            if let tn = json["tool_name"] as? String, tn == "AskUserQuestion" || tn == "ExitPlanMode" {
+                return "needs_input"
+            }
+            return nil
         case "Notification": return "notification"
         default: return hn.lowercased()
         }
     }
     return "notification"
+}
+
+private func mapCodexEvent(_ json: [String: Any]) -> String? {
+    let hn = (json["hook_event_name"] as? String) ?? (json["hookEventName"] as? String) ?? ""
+    switch hn {
+    case "Stop": return "stop"
+    case "PermissionRequest": return "permission_prompt"
+    case "PreToolUse":
+        if let tn = (json["tool_name"] as? String) ?? ((json["toolCall"] as? [String: Any])?["name"] as? String),
+           tn == "request_user_input" || tn == "request_user_input_async" {
+            return "needs_input"
+        }
+        return nil
+    case "Notification": return "notification"
+    default:
+        return hn.isEmpty ? "stop" : hn.lowercased()
+    }
 }
 
 private func isAgySubagent(_ json: [String: Any]) -> Bool {
@@ -310,6 +332,8 @@ if isatty(STDIN_FILENO) == 0 {
         if eventOverride == nil {
             if lowerAgent == "agy" {
                 eventName = mapAgyEvent(json, allowSubagent: allowSubagent)
+            } else if lowerAgent == "codex" {
+                eventName = mapCodexEvent(json)
             } else {
                 eventName = mapClaudeEvent(json)
             }

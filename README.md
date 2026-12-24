@@ -142,6 +142,20 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          { "type": "command", "command": "~/.local/bin/voice-notify-hook --agent claude --event needs_input", "async": true }
+        ]
+      },
+      {
+        "matcher": "ExitPlanMode",
+        "hooks": [
+          { "type": "command", "command": "~/.local/bin/voice-notify-hook --agent claude --event needs_input", "async": true }
+        ]
+      }
+    ],
     "Elicitation": [
       {
         "matcher": "*",
@@ -223,6 +237,21 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 }
 ```
 
+### Pi (`~/.pi/agent/extensions/voice-notify.ts`) & OMP (`~/.omp/agent/extensions/voice-notify.ts`)
+
+Both Pi (`@earendil-works/pi-coding-agent`) and OMP (`@oh-my-pi/pi-coding-agent`) load in-process TypeScript extensions. Run:
+
+```bash
+make install-integrations
+```
+
+This symlinks:
+
+- `integrations/pi-voice-notify.ts` → `~/.pi/agent/extensions/voice-notify.ts` (maps `agent_end`+`agent_settled`, `ask_user*`/`plan_mode_complete`, and `ui_prompt_start(confirm)`; suppresses headless `pi-subagents` and child sessions with `parentSession`).
+- `integrations/omp-voice-notify.ts` → `~/.omp/agent/extensions/voice-notify.ts` (maps `session_stop`, `tool_approval_requested`, `ask`, and `write` plan proposals; suppresses `ctx.agent.kind === "sub"` subagents).
+
+Both extensions dial `<base_dir>/notify.sock` directly over `node:net` with an 80 ms timeout and fail silently (no subprocess spawn).
+
 ---
 
 ## Agent Blueprint Prompts
@@ -286,7 +315,9 @@ Add first-class support for the `[AGENT_NAME]` coding harness to `voice-notify`:
 | `make build` | Compile `build/voice-notifyd` and `build/voice-notify-hook` |
 | `make test` | Run end-to-end dry-run & security regression suite (`scripts/verify_daemon.py`) |
 | `make check-route` | Print current CoreAudio headphone/mic gate verdict as JSON |
-| `make cache` | Pre-generate Japanese clip pool into an immutable `cache/generations/<id>/` directory |
+| `make cache` | Pre-generate all 160 Japanese clips into an immutable `cache/generations/<id>/` directory |
+| `make cache-incremental` | Reuse verified matching clips from `manifest.json` and synthesize only new/changed variants |
+| `make install-integrations` | Symlink `integrations/pi-voice-notify.ts` and `integrations/omp-voice-notify.ts` into `~/.pi` & `~/.omp` |
 | `make worker` | Run `tts_worker.py` in the foreground (defaults to isolated `WORKER_BASE=/tmp/voice-notify-dev`) |
 | `make install-agent` | Stop existing agents, install binaries, render plists, bootstrap LaunchAgents, and ping sockets |
 | `make status` | Check LaunchAgents, `0600` sockets (`scripts/check_sockets.py`), and live route verdict |

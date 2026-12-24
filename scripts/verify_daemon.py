@@ -221,6 +221,8 @@ def check_worker_and_generator_unit() -> None:
         for ph in phrases:
             assert expected_label in ph, f"Missing harness label {expected_label} in {agent}:{event}: {ph}"
             assert "！" not in ph, f"Disallowed exclamation mark in {agent}:{event}: {ph}"
+    assert sum(len(v) for v in worker_mod.PHRASE_VARIANTS.values()) == 160
+    assert ("pi", "stop") in worker_mod.PHRASE_VARIANTS and ("omp", "permission_prompt") in worker_mod.PHRASE_VARIANTS
 
     assert worker_mod.render_phrase("claude", "permission_prompt", tool="Bash") == "クロードがコマンド実行の許可をお待ちしています。"
     assert worker_mod.render_phrase("agy", "stop", project="voice-notify") == "voice notify、アンティグラビティのタスクが完了しました。"
@@ -637,6 +639,17 @@ def main() -> None:
             "agy:stop#0": {"agent": "agy", "event": "stop", "voice": "default", "text": "ok", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 370.0},
             "agy:needs_input#0": {"agent": "agy", "event": "needs_input", "voice": "default", "text": "input", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 365.0},
             "agy:error#0": {"agent": "agy", "event": "error", "voice": "default", "text": "err", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 375.0},
+            "codex:stop#0": {"agent": "codex", "event": "stop", "voice": "default", "text": "ok", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "codex:permission_prompt#0": {"agent": "codex", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "codex:needs_input#0": {"agent": "codex", "event": "needs_input", "voice": "default", "text": "ask", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "pi:stop#0": {"agent": "pi", "event": "stop", "voice": "default", "text": "ok", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "pi:permission_prompt#0": {"agent": "pi", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "pi:needs_input#0": {"agent": "pi", "event": "needs_input", "voice": "default", "text": "ask", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "pi:error#0": {"agent": "pi", "event": "error", "voice": "default", "text": "err", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "omp:stop#0": {"agent": "omp", "event": "stop", "voice": "default", "text": "ok", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "omp:permission_prompt#0": {"agent": "omp", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "omp:needs_input#0": {"agent": "omp", "event": "needs_input", "voice": "default", "text": "ask", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "omp:error#0": {"agent": "omp", "event": "error", "voice": "default", "text": "err", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
         }
         (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -658,9 +671,9 @@ def main() -> None:
             mode = os.stat(sock).st_mode & 0o777
             assert mode == 0o600, f"Expected 0600 socket, got {oct(mode)}"
 
-            # 3.1 Manifest double F0 gate rejected low-F0 clip (9 valid / 10 total, 7 pools)
+            # 3.1 Manifest double F0 gate rejected low-F0 clip (20 valid / 21 total, 18 pools)
             ping = send_uds(sock, {"agent": "claude", "event": "ping"})
-            assert ping["clips"] == 9 and ping["pools"] == 7 and ping["tts_sock_present"] is True and ping["allow_sim_route"] is True
+            assert ping["clips"] == 20 and ping["pools"] == 18 and ping["tts_sock_present"] is True and ping["allow_sim_route"] is True
 
             # 3.2 sim_route with dry_run=False STILL forces dry_run_play (never real audio)
             r_h1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "h1-force-dry", "sim_route": "airpods_ok", "dry_run": False})
@@ -810,6 +823,11 @@ def main() -> None:
                 ("agy", ["--emit-empty-json"], {"conversationId": "err-bg-l4", "rootConversationId": "err-bg-l4", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": False}),
                 ("claude", [], {"session_id": "cl-idle", "hook_event_name": "Notification", "notification_type": "idle_prompt"}),
                 ("claude", [], {"session_id": "cl-fail", "hook_event_name": "StopFailure"}),
+                ("claude", [], {"session_id": "cl-ask", "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}),
+                ("claude", [], {"session_id": "cl-plan", "hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}),
+                ("codex", [], {"thread_id": "cx-stop", "hook_event_name": "Stop"}),
+                ("codex", [], {"thread_id": "cx-perm", "hook_event_name": "PermissionRequest"}),
+                ("codex", [], {"thread_id": "cx-ask", "hook_event_name": "PreToolUse", "tool_name": "request_user_input"}),
             ):
                 subprocess.check_output(
                     [str(HOOK_BIN), "--agent", agent_arg, "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
@@ -821,12 +839,106 @@ def main() -> None:
                 and any(r.get("session") == "err-idle" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "err-bg-l4" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cl-idle" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-fail" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs),
+                and any(r.get("session") == "cl-fail" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-ask" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-plan" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cx-stop" and r.get("agent") == "codex" and r.get("ev") == "stop" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cx-perm" and r.get("agent") == "codex" and r.get("ev") == "permission_prompt" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cx-ask" and r.get("agent") == "codex" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs),
                 timeout=3.0,
-                desc="hook event mapping & ERROR+fullyIdle=false",
+                desc="hook event mapping (agy, claude, codex)",
             )
             for suppressed_sid in ("sub-1", "cancel-1", "bg-1"):
                 assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed agy event leaked: {suppressed_sid}"
+
+            # 3.12b End-to-end Pi & OMP TypeScript extensions executed with bun (if bun is installed)
+            bun_bin = subprocess.run(["which", "bun"], capture_output=True, text=True).stdout.strip()
+            if bun_bin:
+                child_transcript = base / "child_pi.jsonl"
+                child_transcript.write_text(json.dumps({"parentSession": "root-s"}) + "\n", encoding="utf-8")
+                ext_driver = f"""
+import piExt from {json.dumps(str(REPO / "integrations" / "pi-voice-notify.ts"))};
+import ompExt from {json.dumps(str(REPO / "integrations" / "omp-voice-notify.ts"))};
+
+function makeBus() {{
+  const map = new Map();
+  return {{
+    on(name, fn) {{
+      if (!map.has(name)) map.set(name, []);
+      map.get(name).push(fn);
+    }},
+    async emit(name, ev, ctx) {{
+      for (const fn of (map.get(name) || [])) await fn(ev, ctx);
+    }},
+  }};
+}}
+
+const piBus = makeBus();
+piExt(piBus);
+const tuiCtx = (sid, tfile = "") => ({{ mode: "tui", hasUI: true, sessionManager: {{ getSessionId: () => sid, getSessionFile: () => tfile }} }});
+const headlessCtx = (sid) => ({{ mode: "json", hasUI: false, sessionManager: {{ getSessionId: () => sid }} }});
+
+// Suppressed Pi subagent / child sessions
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant" }}] }}, headlessCtx("pi-headless"));
+await piBus.emit("agent_settled", {{}}, headlessCtx("pi-headless"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant" }}] }}, tuiCtx("pi-child", {json.dumps(str(child_transcript))}));
+await piBus.emit("agent_settled", {{}}, tuiCtx("pi-child", {json.dumps(str(child_transcript))}));
+
+// Active Pi events: stop, error, ask_user, plan_mode_complete, ui_prompt_start(confirm)
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "end_turn" }}] }}, tuiCtx("pi-ok"));
+await piBus.emit("agent_settled", {{}}, tuiCtx("pi-ok"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "error", errorMessage: "rate_limit" }}] }}, tuiCtx("pi-err"));
+await piBus.emit("agent_settled", {{}}, tuiCtx("pi-err"));
+await piBus.emit("tool_execution_start", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
+await piBus.emit("tool_execution_end", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
+await piBus.emit("ui_prompt_start", {{ kind: "confirm", title: "Allow?" }}, tuiCtx("pi-perm"));
+await piBus.emit("tool_execution_end", {{ toolName: "plan_mode_complete", isError: false, result: {{ details: {{ plan: "Step 1" }} }} }}, tuiCtx("pi-plan"));
+await piBus.emit("session_shutdown", {{}}, tuiCtx("pi-ok"));
+
+const ompBus = makeBus();
+ompExt(ompBus);
+const ompMain = (sid) => ({{ agent: {{ kind: "main" }}, sessionManager: {{ getSessionId: () => sid }} }});
+const ompSub = (sid) => ({{ agent: {{ kind: "sub" }}, sessionManager: {{ getSessionId: () => sid }} }});
+
+// Suppressed OMP subagent
+await ompBus.emit("session_stop", {{ last_assistant_message: {{}} }}, ompSub("omp-sub"));
+await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompSub("omp-sub"));
+
+// Active OMP events: stop, error, approval, ask, propose plan
+await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "end_turn" }} }}, ompMain("omp-ok"));
+await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "error", errorMessage: "boom" }} }}, ompMain("omp-err"));
+await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompMain("omp-perm"));
+await ompBus.emit("tool_execution_start", {{ toolName: "ask" }}, ompMain("omp-ask"));
+await ompBus.emit("tool_execution_end", {{ toolName: "write", isError: false, result: {{ details: {{ xdev: {{ tool: "propose" }} }} }} }}, ompMain("omp-plan"));
+await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
+"""
+                ext_env = dict(os.environ)
+                ext_env["VOICE_NOTIFY_SOCK"] = sock
+                ext_env["VOICE_NOTIFY_DRY_RUN"] = "1"
+                ext_env["VOICE_NOTIFY_SIM_ROUTE"] = "airpods_ok"
+                subprocess.check_call([bun_bin, "-e", ext_driver], env=ext_env)
+                ext_rows = wait_for_log(
+                    log_path,
+                    lambda rs: all(
+                        any(r.get("session") == sid and r.get("agent") == ag and r.get("ev") == ev and r.get("action") == "dry_run_play" for r in rs)
+                        for sid, ag, ev in (
+                            ("pi-ok", "pi", "stop"),
+                            ("pi-err", "pi", "error"),
+                            ("pi-ask", "pi", "needs_input"),
+                            ("pi-perm", "pi", "permission_prompt"),
+                            ("pi-plan", "pi", "needs_input"),
+                            ("omp-ok", "omp", "stop"),
+                            ("omp-err", "omp", "error"),
+                            ("omp-perm", "omp", "permission_prompt"),
+                            ("omp-ask", "omp", "needs_input"),
+                            ("omp-plan", "omp", "needs_input"),
+                        )
+                    ),
+                    timeout=4.0,
+                    desc="Pi & OMP TypeScript extensions end-to-end delivery",
+                )
+                for suppressed_ext_sid in ("pi-headless", "pi-child", "omp-sub"):
+                    assert not any(r.get("session") == suppressed_ext_sid for r in ext_rows), f"Suppressed extension session leaked: {suppressed_ext_sid}"
 
             # 3.13 10 concurrent hooks via ThreadPoolExecutor
             def call_hook(idx: int) -> float:
@@ -931,7 +1043,7 @@ def main() -> None:
             time.sleep(0.05)
             (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
             ping_reloaded = send_uds(sock, {"agent": "claude", "event": "ping"})
-            assert ping_reloaded["clips"] == 10 and ping_reloaded["pools"] == 8, f"Expected hot-reload to 10 clips / 8 pools, got {ping_reloaded}"
+            assert ping_reloaded["clips"] == 21 and ping_reloaded["pools"] == 19, f"Expected hot-reload to 21 clips / 19 pools, got {ping_reloaded}"
 
             # 3.18 Explicit --event override preserved for non-Stop agy PreToolUse
             subprocess.check_output(
