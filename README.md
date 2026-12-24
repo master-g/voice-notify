@@ -175,6 +175,8 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 }
 ```
 
+> `voice-notify-hook` suppresses a Claude Code `Stop` while its `background_tasks` array is non-empty (the turn is paused, not finished); `StopFailure` and other events still alert.
+
 ### Antigravity (`~/.gemini/config/hooks.json`)
 
 ```json

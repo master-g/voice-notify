@@ -208,6 +208,12 @@ private func drainResponseLineWithDeadline(fd: Int32, deadline: TimeInterval) {
     }
 }
 
+/// Claude's Stop payload lists in-flight work in `background_tasks`. While it is non-empty the session is only
+/// paused and normally wakes itself up, so the turn is not a completion (same policy as agy `fullyIdle == false`).
+private func hasClaudeBackgroundTasks(_ json: [String: Any]) -> Bool {
+    !((json["background_tasks"] as? [Any]) ?? []).isEmpty
+}
+
 private func mapClaudeEvent(_ json: [String: Any]) -> String? {
     if let nt = (json["notification_type"] as? String)?.lowercased(), !nt.isEmpty {
         switch nt {
@@ -219,7 +225,7 @@ private func mapClaudeEvent(_ json: [String: Any]) -> String? {
     }
     if let hn = (json["hook_event_name"] as? String) ?? (json["hookEventName"] as? String), !hn.isEmpty {
         switch hn {
-        case "Stop": return "stop"
+        case "Stop": return hasClaudeBackgroundTasks(json) ? nil : "stop"
         case "StopFailure", "PermissionDenied": return "error"
         case "PermissionRequest": return "permission_prompt"
         case "Elicitation": return "needs_input"
@@ -347,6 +353,8 @@ if isatty(STDIN_FILENO) == 0 {
                     eventName = mapAgyStopEvent(json)
                 }
             }
+        } else if lowerAgent == "claude", eventOverride == "stop", hasClaudeBackgroundTasks(json) {
+            eventName = nil
         }
 
         if includeContext {

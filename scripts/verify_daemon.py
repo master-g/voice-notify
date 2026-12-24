@@ -878,12 +878,21 @@ def main() -> None:
                     [str(HOOK_BIN), "--agent", "agy", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
                     input=json.dumps(payload_in).encode("utf-8"),
                 )
+            # Claude Stop with in-flight background work is a pause, not a completion (with and without --event stop).
+            bg_task = {"id": "b1", "type": "shell", "status": "running", "description": "tests", "command": "make test"}
+            for sid, extra_flags in (("cl-bg-mapped", []), ("cl-bg-override", ["--event", "stop"])):
+                subprocess.check_output(
+                    [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
+                    input=json.dumps({"session_id": sid, "hook_event_name": "Stop", "background_tasks": [bg_task]}).encode("utf-8"),
+                )
             for agent_arg, extra_flags, payload_in in (
                 ("agy", ["--emit-empty-json"], {"conversationId": "ask-1", "rootConversationId": "ask-1", "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question"}}),
                 ("agy", ["--emit-empty-json"], {"conversationId": "err-idle", "rootConversationId": "err-idle", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": True}),
                 ("agy", ["--emit-empty-json"], {"conversationId": "err-bg-l4", "rootConversationId": "err-bg-l4", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": False}),
                 ("claude", [], {"session_id": "cl-idle", "hook_event_name": "Notification", "notification_type": "idle_prompt"}),
                 ("claude", [], {"session_id": "cl-fail", "hook_event_name": "StopFailure"}),
+                ("claude", ["--event", "stop"], {"session_id": "cl-done", "hook_event_name": "Stop", "background_tasks": []}),
+                ("claude", ["--event", "error"], {"session_id": "cl-fail-bg", "hook_event_name": "StopFailure", "background_tasks": [bg_task]}),
                 ("claude", [], {"session_id": "cl-ask", "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}),
                 ("claude", [], {"session_id": "cl-plan", "hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}),
                 ("codex", [], {"thread_id": "cx-stop", "hook_event_name": "Stop"}),
@@ -901,6 +910,8 @@ def main() -> None:
                 and any(r.get("session") == "err-bg-l4" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cl-idle" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cl-fail" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-done" and r.get("ev") == "stop" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-fail-bg" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cl-ask" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cl-plan" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
                 and any(r.get("session") == "cx-stop" and r.get("agent") == "codex" and r.get("ev") == "stop" and r.get("action") == "dry_run_play" for r in rs)
@@ -909,8 +920,8 @@ def main() -> None:
                 timeout=3.0,
                 desc="hook event mapping (agy, claude, codex)",
             )
-            for suppressed_sid in ("sub-1", "cancel-1", "bg-1"):
-                assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed agy event leaked: {suppressed_sid}"
+            for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override"):
+                assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed event leaked: {suppressed_sid}"
 
             # 3.12b End-to-end Pi & OMP TypeScript extensions executed with bun (if bun is installed)
             bun_bin = subprocess.run(["which", "bun"], capture_output=True, text=True).stdout.strip()
