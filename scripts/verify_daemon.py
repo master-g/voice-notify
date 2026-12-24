@@ -499,6 +499,9 @@ def check_real_tts_worker_ipc() -> None:
 
             pong = send_uds(str(sock), {"op": "ping"})
             assert pong["status"] == "ok" and pong["loaded"] is False and pong["default_voice"] == "default", pong
+            # ping stays "ok" (static clips still work) but must report that synthesis cannot run
+            assert pong["synth_ready"] is False, pong
+            assert {"missing_model", "missing_codec", "missing_ref_wav:default"} <= set(pong["synth_problems"]), pong
 
             # Fragmented JSONL frame succeeds; incomplete/oversized rejected
             frag_raw = send_uds_raw(str(sock), b'{"op": "ping"}\n', chunk_size=3, delay=0.01)

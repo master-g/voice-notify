@@ -44,6 +44,8 @@ install-integrations: ## Symlink Pi and OMP in-process voice-notify extensions i
 	@echo "[OK] Linked Pi and OMP extensions"
 
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
+	@if [ -z "$$VOICE_NOTIFY_VOICES_CONFIG" ] && [ -f "$(BASE_DIR)/voices.json" ]; then export VOICE_NOTIFY_VOICES_CONFIG="$(BASE_DIR)/voices.json"; fi; \
+	if [ -z "$$VOICE_NOTIFY_MODEL" ]; then export VOICE_NOTIFY_MODEL="$(BASE_DIR)/models/Irodori-TTS-v5-Small-MF/model.safetensors"; fi; \
 	HF_HOME="$(HF_HOME)" "$(VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(TTS_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"
 
 install-agent: check-mount build ## Stage & validate plists offline first, then swap binaries/LaunchAgents and verify sockets

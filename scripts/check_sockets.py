@@ -56,6 +56,9 @@ def check_one(name: str, path: Path, payload: dict, wait_sec: float) -> bool:
                     resp = ping_socket(path, payload)
                     if resp.get("status") == "ok":
                         print(f"[OK] {name} ({oct(mode)}): {json.dumps(resp, ensure_ascii=False)}")
+                        if resp.get("synth_ready") is False:
+                            # Static clips still play without runtime TTS, so warn instead of failing.
+                            print(f"[WARN] {name}: runtime synthesis unavailable: {', '.join(resp['synth_problems'])}", file=sys.stderr)
                         return True
                     last_err = f"bad_status:{resp}"
                 except Exception as exc:

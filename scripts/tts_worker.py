@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import fcntl
 import gc
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -45,6 +46,7 @@ SOCK_PROBE_INTERVAL_SEC = 2.0
 SOCK_PROBE_MAX_FAILURES = 3
 REQ_DEADLINE_SEC = 40.0
 CACHE_KEY_RE = re.compile(r"^[0-9a-f]{24}$")
+SYNTH_MODULES = ("librosa", "numpy", "soundfile", "torch", "torchaudio", "irodori_tts")
 ALLOWED_OPS = {"ping", "unload", "synthesize"}
 BANNED_STYLE_RE = re.compile(r"\b(?:whisper|quiet|soft|male|gentle)\b", re.IGNORECASE)
 
@@ -858,6 +860,19 @@ class TTSWorker:
         os.replace(tmp, self.meta_path)
         self._dirty_hits = 0
 
+    def _synth_problems(self) -> list[str]:
+        """Cheap readiness check (no heavy imports, no model load) reported by ping."""
+        problems = [f"missing_module:{m}" for m in SYNTH_MODULES if importlib.util.find_spec(m) is None]
+        if not os.path.isfile(self.model_path):
+            problems.append("missing_model")
+        if os.path.isabs(self.codec_path) and not os.path.isfile(self.codec_path):
+            problems.append("missing_codec")
+        for profile in self.voice_config.voices.values():
+            in_use = profile.name == self.voice_config.default_voice or profile.name in self.voice_config.voice_by_agent.values()
+            if in_use and not os.path.isfile(profile.ref_wav):
+                problems.append(f"missing_ref_wav:{profile.name}")
+        return problems
+
     def _ensure_imports(self) -> None:
         if self._torch is not None:
             return
@@ -1246,9 +1261,12 @@ class TTSWorker:
                     elif op_val == "ping":
                         with self._state_lock:
                             cached_count = len(self._meta)
+                        problems = self._synth_problems()
                         resp = {
                             "status": "ok",
                             "loaded": self._rt is not None,
+                            "synth_ready": not problems,
+                            "synth_problems": problems,
                             "model": self.model_label,
                             "voices": sorted(self.voice_config.voices.keys()),
                             "default_voice": self.voice_config.default_voice,
