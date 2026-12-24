@@ -26,11 +26,11 @@
 - Install Pi / OMP extensions: `make install-integrations` (symlinks into `~/.pi/agent/extensions/` and `~/.omp/agent/extensions/`).
 - Enable the Claude Code summary mod: `make install-voice-summary` (sends reply text to Claude Haiku; ask first).
 - Foreground worker (isolated dev dir): `make worker` (`WORKER_BASE=/tmp/voice-notify-dev` by default).
-- LaunchAgent management: `make install-agent` / `make status` / `make restart` / `make stop`.
+- LaunchAgent management: `make install-agent` / `make status` / `make restart` / `make stop`. `RUNTIME_TTS := 0` in `local.mk` keeps the runtime TTS worker off; `make disable-tts` stops it now.
 
 ## Workflows & Invariants
 
-- **Confirmation gates**: Host-mutating commands (`make install-agent`, `make restart`, `make stop`, `make cache`) and remote pushes require explicit user confirmation.
+- **Confirmation gates**: Host-mutating commands (`make install-agent`, `make disable-tts`, `make restart`, `make stop`, `make cache`) and remote pushes require explicit user confirmation.
 - **Fail-closed microphone gate**: Never trust output-device `in_running` (false-positive on AirPods). Always read `kAudioDevicePropertyDeviceIsRunningSomewhere` on `default_input` under `kAudioObjectPropertyScopeInput`; missing device or CoreAudio error maps to `unknown(OSStatus)` and blocks playback. Only explicit `idle` is allowed.
 - **Three-stage route gate + in-RAM playback**: Hook enforces an 80 ms monotonic end-to-end deadline, bounded non-blocking stdin read, `SO_NOSIGPIPE`, and always exits `0`. `voice-notifyd` disables `sim_route` in production (only `--allow-sim-route` enables it and forces `dry_run = true`), checks routing before synthesis, after synthesis, and continuously during `AVAudioPlayer(data:)` playback. Allows only non-speaker Bluetooth (`blue`), wired headphones (`bltn` + `'hdpn'`/`headphone`/`耳机`), or named non-speaker USB audio.
 - **Native Japanese & audio QA**: Zero `jieba`/`pypinyin`; strip Irodori v5 `[...]`/`<...>` tags from dynamic fragments; enforce strict request schema validation and managed-path-only cache eviction in `tts_worker.py`; enforce `F0 >= 200 Hz` + `peak >= 0.08` + peak limiting on generation and re-enforce `F0 >= 200 Hz` in `voice-notifyd`. Voice profiles and reference WAV paths live strictly outside the repo in `<base_dir>/voices.json`.

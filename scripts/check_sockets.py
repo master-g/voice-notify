@@ -74,11 +74,12 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Verify socket ownership/0600 permissions and ping voice-notifyd & tts_worker")
     p.add_argument("--base-dir", type=Path, default=None)
     p.add_argument("--wait", type=float, default=0.0, help="Seconds to wait for sockets to become ready")
+    p.add_argument("--no-tts", action="store_true", help="Skip tts.sock (runtime TTS disabled)")
     args = p.parse_args()
 
     base_dir = args.base_dir or default_base_dir()
     ok_notify = check_one("notify", base_dir / "notify.sock", {"agent": "claude", "event": "ping"}, args.wait)
-    ok_tts = check_one("tts", base_dir / "tts.sock", {"op": "ping"}, args.wait)
+    ok_tts = args.no_tts or check_one("tts", base_dir / "tts.sock", {"op": "ping"}, args.wait)
     sys.exit(0 if (ok_notify and ok_tts) else 1)
 
 

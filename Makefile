@@ -1,4 +1,4 @@
-.PHONY: help build cache cache-incremental worker install-agent install-integrations install-voice-summary restart status stop check-route test check-mount
+.PHONY: help build cache cache-incremental worker install-agent install-integrations install-voice-summary disable-tts restart status stop check-route test check-mount
 
 -include local.mk
 
@@ -18,6 +18,9 @@ WORKER_VENV_PY ?= $(VENV_PY)
 WORKER_MODEL ?= $(TTS_MODEL)
 HF_HOME ?= $(HOME)/.cache/huggingface
 IDLE_UNLOAD ?= 600
+# 0 = static clips only: the runtime TTS LaunchAgent is not started or health-checked.
+RUNTIME_TTS ?= 1
+SOCKET_ARGS := $(if $(filter 0,$(RUNTIME_TTS)),--no-tts)
 SWIFT_CACHE ?= /tmp/swift-module-cache
 
 help: ## Show available make targets
@@ -78,13 +81,22 @@ install-agent: check-mount build ## Stage & validate plists offline first, then 
 	rm -f "$(PREFIX)/voice-notifyd" "$(PREFIX)/voice-notify-hook"
 	install -m 0755 build/voice-notifyd build/voice-notify-hook "$(PREFIX)/"
 	cp "$(STAGED_PLIST)" "$(PLIST)"
+ifneq ($(RUNTIME_TTS),0)
 	cp "$(STAGED_TTS_PLIST)" "$(TTS_PLIST)"
+	launchctl enable gui/$$(id -u)/com.local.voice-notify-tts
 	launchctl bootstrap gui/$$(id -u) "$(TTS_PLIST)"
+endif
 	launchctl bootstrap gui/$$(id -u) "$(PLIST)"
-	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" --wait 6.0
+	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" --wait 6.0 $(SOCKET_ARGS)
 
-restart: ## Restart both LaunchAgents
+disable-tts: ## Stop only the runtime TTS LaunchAgent, also after login (set RUNTIME_TTS := 0 in local.mk too)
+	launchctl disable gui/$$(id -u)/com.local.voice-notify-tts
+	-launchctl bootout gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null || true
+
+restart: ## Restart the enabled LaunchAgents
+ifneq ($(RUNTIME_TTS),0)
 	launchctl kickstart -k gui/$$(id -u)/com.local.voice-notify-tts
+endif
 	launchctl kickstart -k gui/$$(id -u)/com.local.voice-notify
 
 stop: ## Unload and stop both LaunchAgents
@@ -102,13 +114,15 @@ status: ## Show LaunchAgent status, live CoreAudio route gate, and verify 0600 s
 	echo "=== voice-notify-tts ==="; \
 	if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null); then \
 		printf '%s\n' "$$out" | head -n 15; \
+	elif [ "$(RUNTIME_TTS)" = 0 ]; then \
+		echo "disabled (RUNTIME_TTS=0)"; \
 	else \
 		echo "not loaded"; rc=1; \
 	fi; \
 	echo "=== route ==="; \
 	if [ -x "$(PREFIX)/voice-notifyd" ]; then "$(PREFIX)/voice-notifyd" --check-route; else ./build/voice-notifyd --check-route; fi; \
 	echo "=== sockets ==="; \
-	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" || rc=1; \
+	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" $(SOCKET_ARGS) || rc=1; \
 	exit $$rc
 
 check-route: build ## Print current CoreAudio headphone/mic gate verdict as JSON

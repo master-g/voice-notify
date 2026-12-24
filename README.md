@@ -189,6 +189,10 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 > `voice-notify-hook` suppresses a Claude Code `Stop` while its `background_tasks` array is non-empty (the turn is paused, not finished); `StopFailure` and other events still alert.
 
+#### Optional: static clips only (no runtime TTS)
+
+Set `RUNTIME_TTS := 0` in `local.mk` and run `make disable-tts`. Alerts that carry a tool or project name then play the generic pre-generated clip. Later `make install-agent`, `make restart`, and `make status` runs keep the worker off. To re-enable it, remove that line and run `make install-agent`.
+
 #### Optional: spoken summaries (`integrations/claude-voice-summary`)
 
 > Experimental and on hold: long realtime clips had audible artifacts and took several seconds to start. See the [realtime TTS research notes](./docs/research/realtime-tts.md) (Chinese).
