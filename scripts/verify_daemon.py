@@ -597,6 +597,38 @@ def check_prod_daemon_security_and_locks() -> None:
             proc.wait(timeout=3)
 
 
+def check_lost_socket_exits_nonzero() -> None:
+    """Both services must exit non-zero (so launchd restarts them) once their socket path is unreachable."""
+    with tempfile.TemporaryDirectory(prefix="vn-lost-") as td:
+        base = Path(td)
+        procs = {
+            base / "notify.sock": subprocess.Popen([str(DAEMON_BIN), "--base-dir", str(base), "--no-tts"], stderr=subprocess.DEVNULL),
+            base / "tts.sock": subprocess.Popen(
+                [sys.executable, str(WORKER_PY), "--base-dir", str(base), "--model", "/nonexistent/model.safetensors"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+        }
+        try:
+            for sock in procs:
+                for _ in range(60):
+                    if sock.exists():
+                        break
+                    time.sleep(0.05)
+                assert sock.exists(), f"{sock.name} did not appear"
+            time.sleep(2.5)  # at least one successful probe must not stop a healthy service
+            for sock, proc in procs.items():
+                assert proc.poll() is None, f"Healthy service for {sock.name} exited"
+                sock.unlink()
+            for sock, proc in procs.items():
+                assert proc.wait(timeout=12.0) != 0, f"Service for {sock.name} must exit non-zero after losing its socket"
+        finally:
+            for proc in procs.values():
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+
 def main() -> None:
     # 0. Static + unit checks
     check_worker_and_generator_unit()
@@ -614,6 +646,9 @@ def main() -> None:
 
     # 2. Production daemon security tests
     check_prod_daemon_security_and_locks()
+
+    # 2b. Lost socket (e.g. external volume dropped and remounted) triggers a non-zero exit
+    check_lost_socket_exits_nonzero()
 
     # 3. Full end-to-end test suite with --allow-sim-route
     with tempfile.TemporaryDirectory(prefix="vn-test-") as tmp:

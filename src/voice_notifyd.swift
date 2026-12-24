@@ -566,6 +566,8 @@ let maxReqBytes = 16_384
 let maxTTSRespBytes = 65_536
 let maxConcurrentConns = 32
 let maxLogBytes: UInt64 = 5 * 1024 * 1024
+let sockProbeIntervalSec = 2.0
+let sockProbeMaxFailures = 3
 
 private func eventPriority(_ event: String) -> Int {
     switch event {
@@ -1279,6 +1281,15 @@ final class VoiceNotifyDaemon {
         log(["event": "daemon_stopped", "pid": getpid()])
     }
 
+    /// Connect to our own sockPath. A remounted volume keeps the socket file (often with the same inode),
+    /// so only a real connect() proves clients can still reach this process.
+    private func isSocketReachable() -> Bool {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return true } // fd exhaustion is handled by the accept loop
+        defer { close(fd) }
+        return connectWithDeadline(fd: fd, path: sockPath, deadline: monotonicNow() + 0.5)
+    }
+
     private func acquireInstanceLock() throws {
         let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
@@ -1441,8 +1452,24 @@ final class VoiceNotifyDaemon {
         acceptThread.start()
 
         // Drive RunLoop.main so AVAudioPlayerDelegate callbacks are delivered reliably while running.
+        var nextProbe = monotonicNow() + sockProbeIntervalSec
+        var probeFailures = 0
         while isRunning() {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            guard monotonicNow() >= nextProbe else { continue }
+            nextProbe = monotonicNow() + sockProbeIntervalSec
+            // While the volume is away there is nothing to rebind; wait for it to come back.
+            if (try? ensureVolumeMounted(for: baseDir)) == nil || isSocketReachable() {
+                probeFailures = 0
+                continue
+            }
+            probeFailures += 1
+            if probeFailures >= sockProbeMaxFailures && isRunning() {
+                log(["event": "socket_unreachable", "sock": sockPath])
+                shutdown()
+                // Non-zero exit makes launchd (KeepAlive.SuccessfulExit=false) start a fresh instance.
+                throw NSError(domain: "voice-notifyd", code: Int(ECONNREFUSED), userInfo: [NSLocalizedDescriptionKey: "Socket no longer reachable: \(sockPath)"])
+            }
         }
 
         errLock.lock()

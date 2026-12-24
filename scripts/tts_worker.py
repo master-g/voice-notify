@@ -41,6 +41,8 @@ MAX_CONCURRENT_CONNS = 16
 MAX_PENDING_SYNTH = 4
 MAX_VARIANT_KEYS = 64
 INDEX_FLUSH_EVERY_HITS = 5
+SOCK_PROBE_INTERVAL_SEC = 2.0
+SOCK_PROBE_MAX_FAILURES = 3
 REQ_DEADLINE_SEC = 40.0
 CACHE_KEY_RE = re.compile(r"^[0-9a-f]{24}$")
 ALLOWED_OPS = {"ping", "unload", "synthesize"}
@@ -1267,6 +1269,20 @@ class TTSWorker:
         finally:
             self._conn_sem.release()
 
+    def _socket_lost(self) -> bool:
+        """True when the volume is mounted but clients can no longer connect to sock_path."""
+        try:
+            ensure_volume_mounted(self.base_dir)
+        except FileNotFoundError:
+            return False
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            try:
+                probe.connect(str(self.sock_path))
+            except OSError:
+                return True
+        return False
+
     def _acquire_instance_lock(self) -> None:
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         os.fchmod(fd, 0o600)
@@ -1320,7 +1336,15 @@ class TTSWorker:
                 f"[tts-worker] listening on {self.sock_path} (model={self.model_label}, idle_unload={self.idle_unload_sec}s)",
                 flush=True,
             )
+            next_probe = time.monotonic() + SOCK_PROBE_INTERVAL_SEC
+            probe_failures = 0
             while self._running:
+                if time.monotonic() >= next_probe:
+                    next_probe = time.monotonic() + SOCK_PROBE_INTERVAL_SEC
+                    probe_failures = probe_failures + 1 if self._socket_lost() else 0
+                    if probe_failures >= SOCK_PROBE_MAX_FAILURES:
+                        # Non-zero exit makes launchd (KeepAlive.SuccessfulExit=false) start a fresh instance.
+                        raise RuntimeError(f"Socket no longer reachable: {self.sock_path}")
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
