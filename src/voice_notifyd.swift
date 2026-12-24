@@ -775,13 +775,15 @@ final class VoiceNotifyDaemon {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
-        guard configureSocketSafety(fd, timeoutSec: ttsTimeoutSec) else {
+        // Free text is a live summary: past 12 s (worker loading its model) the static clip is more useful.
+        let timeoutSec = (item.text ?? "").isEmpty ? ttsTimeoutSec : min(ttsTimeoutSec, 12.0)
+        guard configureSocketSafety(fd, timeoutSec: timeoutSec) else {
             log(["action": "tts_sockopt_failed", "agent": item.agent, "ev": item.event])
             return nil
         }
 
         // Single monotonic end-to-end deadline across connect + writeAll + readLine.
-        let deadline = monotonicNow() + ttsTimeoutSec
+        let deadline = monotonicNow() + timeoutSec
         guard connectWithDeadline(fd: fd, path: ttsSockPath, deadline: deadline) else {
             log(["action": "tts_connect_failed", "agent": item.agent, "ev": item.event, "sock": ttsSockPath])
             return nil

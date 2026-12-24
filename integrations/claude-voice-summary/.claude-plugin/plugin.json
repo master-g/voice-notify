@@ -1,0 +1,5 @@
+{
+  "name": "voice-summary",
+  "version": "0.1.0",
+  "description": "Speaks a short Japanese summary of Claude's replies and questions through voice-notify"
+}

@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -686,9 +687,103 @@ def check_lost_socket_exits_nonzero() -> None:
                     proc.wait(timeout=3)
 
 
+def check_claude_voice_summary() -> None:
+    """Drive the Claude Code summary mod with a fake engine; needs a node that strips TypeScript types."""
+    node = shutil.which("node")
+    if not node or subprocess.run([node, "-p", "process.features.typescript"], capture_output=True, text=True).stdout.strip() != "strip":
+        print("[SKIP] Claude voice-summary mod (needs node >= 22.18)")
+        return
+    mod = REPO / "integrations" / "claude-voice-summary" / "hooks" / "register.ts"
+    driver = "import { clip, describe, hasSecret, register, spoken } from " + json.dumps(mod.as_uri()) + r""";
+import assert from "node:assert/strict";
+
+assert.equal(spoken("PRをmainにpushしました。。"), "プルリクエストをメインにプッシュしました。");
+assert.equal(spoken("omarchyの作業が完了。", { omarchy: "オマーチー" }), "オマーチーの作業が完了。");
+assert.equal(spoken("Kubernetesを更新しました。"), undefined);
+assert.equal(spoken("あ".repeat(121)), undefined);
+assert.equal(spoken(" 。"), undefined);
+const long = clip("始" + "x".repeat(9000) + "终");
+assert.ok(long.length < 6100 && long.startsWith("始") && long.endsWith("终"));
+for (const s of ["token: abcd1234", "ghp_" + "a".repeat(30), "验证码 482913", '"api_key": "zzzzzz"']) assert.ok(hasSecret(s), s);
+for (const s of ["超时已修复，测试通过。", "密钥出现在启动参数里，建议更换。", "used 1200 tokens"]) assert.ok(!hasSecret(s), s);
+assert.match(describe("AskUserQuestion", { questions: [{ question: "装吗？", options: [{ label: "装" }, { label: "不装" }] }] }), /装吗？ 选项：装；不装/);
+
+async function session({ reply, interactive = true, entrypoint = "cli" } = {}) {
+  const hooks = {}, env = { HOME: "/h", CLAUDE_CODE_ENTRYPOINT: entrypoint }, sent = [], asked = [], timers = [];
+  register((name, fn) => { hooks[name] = fn; });
+  const $ = {
+    env: { get: async k => env[k], set: async (k, v) => { env[k] = v; return {}; } },
+    fs: { read: async () => { throw new Error("absent"); } },
+    clock: { after: (_, fn) => { timers.push(fn); } },
+    session: { id: async () => "s", cwd: async () => "/w/p" },
+    process: { run: async (argv, init) => { sent.push({ argv, init }); return { exitCode: 0 }; } },
+    model: { complete: async (req, opt) => { asked.push(req); return reply(req, opt); } },
+  };
+  const fire = async (name, e, result = {}) => hooks[name]($, { session_id: "s", cwd: "/w/p", ...e }, async () => result);
+  const settle = async () => { for (const fn of timers.splice(0)) fn(); await new Promise(r => setTimeout(r, 5)); };
+  await fire("session.start", { isInteractive: interactive });
+  return { env, sent, asked, fire, settle };
+}
+const says = (speak, ja) => async () => ({ isAnswered: true, text: JSON.stringify({ speak, ja }) });
+const texts = s => s.sent.map(x => [x.argv[x.argv.indexOf("--event") + 1], x.argv.includes("--text") ? x.argv.at(-1) : null]);
+
+let s = await session({ reply: says(true, "テストは通りました。") });
+assert.equal(s.env.VOICE_NOTIFY_SUMMARY, "1");
+await s.fire("classic.Stop", { last_assistant_message: "测试通过" }); await s.settle();
+assert.deepEqual(texts(s), [["stop", "テストは通りました。"]]);
+assert.equal(s.sent[0].init.env.VOICE_NOTIFY_SUMMARY, ""); // its own call must not be muted
+assert.equal(JSON.parse(s.sent[0].init.stdin).session_id, "s");
+
+// Paused, blocked and "nothing to report" turns stay silent.
+s = await session({ reply: says(false, "") });
+await s.fire("classic.Stop", { last_assistant_message: "x", background_tasks: [{}] }); await s.settle();
+await s.fire("classic.Stop", { last_assistant_message: "x" }, { block: "go on" }); await s.settle();
+assert.equal(s.asked.length, 0);
+await s.fire("classic.Stop", { last_assistant_message: "好的" }); await s.settle();
+assert.deepEqual([s.asked.length, s.sent.length], [1, 0]);
+
+// Every failure falls back to the static clip, and a secret never reaches the model.
+for (const reply of [async () => ({ isAnswered: false, reason: "aborted" }), async () => ({ isAnswered: true, text: "{" }), async () => { throw new Error("blocked"); }, says(true, "Kubernetesです。")]) {
+  s = await session({ reply });
+  await s.fire("classic.Stop", { last_assistant_message: "done" }); await s.settle();
+  assert.deepEqual(texts(s), [["stop", null]]);
+}
+s = await session({ reply: says(true, "はい。") });
+await s.fire("classic.Stop", { last_assistant_message: "password: hunter22" }); await s.settle();
+assert.deepEqual([s.asked.length, texts(s)], [0, [["stop", null]]]);
+
+// Questions and permissions are always announced, once each, and dropped when already answered.
+s = await session({ reply: says(false, "プッシュを許可しますか。") });
+await s.fire("classic.PermissionRequest", { tool_name: "Bash", tool_input: { command: "git push" } }); await s.settle();
+await s.fire("classic.PreToolUse", { tool: "AskUserQuestion", questions: [] }); await s.settle();
+await s.fire("classic.PermissionRequest", { tool_name: "AskUserQuestion", tool_input: {} }); await s.settle();
+await s.fire("classic.PreToolUse", { tool: "Bash", command: "ls" }); await s.settle();
+assert.deepEqual(texts(s).map(x => x[0]), ["permission_prompt", "needs_input"]);
+for (const [name, e] of [["classic.PostToolUse", { tool_name: "Bash" }], ["classic.UserPromptSubmit", {}]]) {
+  s = await session({ reply: says(true, "許可しますか。") });
+  await s.fire("classic.PermissionRequest", { tool_name: "Bash", tool_input: {} });
+  await s.fire(name, e); await s.settle();
+  assert.equal(s.sent.length, 0);
+}
+
+// `claude -p` exits before a summary could play: leave its alerts to the settings hooks.
+s = await session({ reply: says(true, "はい。"), interactive: false, entrypoint: "sdk-cli" });
+assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
+await s.fire("classic.Stop", { last_assistant_message: "x" }); await s.settle();
+assert.equal(s.sent.length, 0);
+s = await session({ reply: says(true, "はい。") });
+await s.fire("session.end", { reason: "unload" });
+assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
+"""
+    subprocess.run([node, "--input-type=module", "-e", driver], check=True, timeout=30)
+    print("[PASS] Claude voice-summary mod: text gates, static fallback, answered/paused suppression")
+
+
 def main() -> None:
+    os.environ.pop("VOICE_NOTIFY_SUMMARY", None)  # set when run inside a session that has the summary mod
     # 0. Static + unit checks
     check_worker_and_generator_unit()
+    check_claude_voice_summary()
     subprocess.check_call(["python3", "-m", "py_compile", str(WORKER_PY), str(GEN_CACHE_PY), str(CHECK_SOCKS_PY), str(RENDER_PLIST_PY)])
 
     # MEDIUM-05: Execute production Swift evaluateRouteSnapshots() directly across 14 device/mic snapshots
@@ -756,7 +851,7 @@ def main() -> None:
         )
         try:
             for _ in range(50):
-                if os.path.exists(sock):
+                if os.path.exists(sock) and os.stat(sock).st_mode & 0o777 == 0o600:  # bind, then chmod
                     break
                 time.sleep(0.05)
             assert os.path.exists(sock), "Daemon socket did not appear"
@@ -965,6 +1060,28 @@ def main() -> None:
             )
             for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override"):
                 assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed event leaked: {suppressed_sid}"
+
+            # 3.12a VOICE_NOTIFY_SUMMARY=1 mutes only what the summary mod announces itself.
+            summary_env = {**os.environ, "VOICE_NOTIFY_SUMMARY": "1"}
+            for sid, payload, flags in (
+                ("sum-stop", {"hook_event_name": "Stop"}, ["--event", "stop"]),
+                ("sum-perm", {"hook_event_name": "PermissionRequest", "tool_name": "Bash"}, ["--event", "permission_prompt"]),
+                ("sum-ask", {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}, ["--event", "needs_input"]),
+                ("sum-note", {"hook_event_name": "Notification", "notification_type": "permission_prompt"}, []),
+                ("sum-fail", {"hook_event_name": "StopFailure"}, ["--event", "error"]),
+                ("sum-idle", {"hook_event_name": "Notification", "notification_type": "idle_prompt"}, []),
+            ):
+                subprocess.run(
+                    [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *flags],
+                    input=json.dumps({"session_id": sid, **payload}).encode(), env=summary_env, check=True,
+                )
+            summary_rows = wait_for_log(
+                log_path,
+                lambda rs: all(any(r.get("session") == sid and r.get("action") == "dry_run_play" for r in rs) for sid in ("sum-fail", "sum-idle")),
+                desc="events the summary mod does not cover still alert",
+            )
+            for muted in ("sum-stop", "sum-perm", "sum-ask", "sum-note"):
+                assert not any(r.get("session") == muted for r in summary_rows), f"Muted event leaked: {muted}"
 
             # 3.12b End-to-end Pi & OMP TypeScript extensions executed with bun (if bun is installed)
             bun_bin = subprocess.run(["which", "bun"], capture_output=True, text=True).stdout.strip()

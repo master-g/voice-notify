@@ -189,6 +189,24 @@ make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio ro
 
 > `voice-notify-hook` suppresses a Claude Code `Stop` while its `background_tasks` array is non-empty (the turn is paused, not finished); `StopFailure` and other events still alert.
 
+#### Optional: spoken summaries (`integrations/claude-voice-summary`)
+
+A Claude Code mod that replaces the generic clip with a short Japanese summary of what Claude finished, asked, or needs permission for. It calls Claude Haiku 5.5 through the session's own login (no API key; usage counts toward that session), then speaks the whole text in one synthesis via `voice-notify-hook --text`.
+
+```bash
+make install-agent          # the hook and daemon must be current
+make install-voice-summary  # new Claude Code sessions load the mod
+```
+
+- **What is sent**: the final reply, question, or permission request (at most about 6,000 characters) goes to the Claude API. Text that looks like a key, password, or one-time code is not sent and plays the static clip.
+- **What is stored**: the spoken summary text stays in `<base_dir>/cache/runtime/index.json` (`0600`, up to 250 clips).
+- **Fallback**: a model error, a 5 s model timeout, leftover Latin letters, more than 120 characters, or 12 s of synthesis (for example a cold worker) plays the static clip.
+- **No double alerts**: while loaded, the mod sets `VOICE_NOTIFY_SUMMARY=1`, and `voice-notify-hook` skips the events the mod announces. Keep the hooks above; they still cover errors, idle prompts, elicitations, `claude -p`, and sessions without the mod.
+- **Names**: add readings for project names in `~/.config/voice-notify/kana.json`, e.g. `{"my-app": "マイアップ"}`.
+- **Disable**: delete the `~/.claude/skills/voice-summary` symlink.
+
+Summaries can omit a detail; the screen stays authoritative.
+
 ### Antigravity (`~/.gemini/config/hooks.json`)
 
 ```json
@@ -331,6 +349,7 @@ Add first-class support for the `[AGENT_NAME]` coding harness to `voice-notify`:
 | `make check-route` | Print current CoreAudio headphone/mic gate verdict as JSON |
 | `make cache` | Pre-generate all 160 Japanese clips into an immutable `cache/generations/<id>/` directory |
 | `make cache-incremental` | Reuse verified matching clips from `manifest.json` and synthesize only new/changed variants |
+| `make install-voice-summary` | Enable the Claude Code spoken-summary mod (sends replies to Claude Haiku) |
 | `make install-integrations` | Symlink `integrations/pi-voice-notify.ts` and `integrations/omp-voice-notify.ts` into `~/.pi` & `~/.omp` |
 | `make worker` | Run `tts_worker.py` in the foreground (defaults to isolated `WORKER_BASE=/tmp/voice-notify-dev`) |
 | `make install-agent` | Stop existing agents, install binaries, render plists, bootstrap LaunchAgents, and ping sockets |

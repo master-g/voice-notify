@@ -1,4 +1,4 @@
-.PHONY: help build cache cache-incremental worker install-agent install-integrations restart status stop check-route test check-mount
+.PHONY: help build cache cache-incremental worker install-agent install-integrations install-voice-summary restart status stop check-route test check-mount
 
 -include local.mk
 
@@ -45,6 +45,11 @@ install-integrations: ## Symlink Pi and OMP in-process voice-notify extensions i
 	ln -sfn "$(REPO_DIR)/integrations/pi-voice-notify.ts" "$(HOME)/.pi/agent/extensions/voice-notify.ts"
 	ln -sfn "$(REPO_DIR)/integrations/omp-voice-notify.ts" "$(HOME)/.omp/agent/extensions/voice-notify.ts"
 	@echo "[OK] Linked Pi and OMP extensions"
+
+install-voice-summary: ## Enable spoken summaries in new Claude Code sessions (sends replies to Claude Haiku; symlinks into ~/.claude/skills)
+	mkdir -p "$(HOME)/.claude/skills"
+	ln -sfn "$(REPO_DIR)/integrations/claude-voice-summary" "$(HOME)/.claude/skills/voice-summary"
+	@echo "[OK] Linked voice-summary (remove the symlink to disable)"
 
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
 	@if [ -z "$$VOICE_NOTIFY_VOICES_CONFIG" ] && [ -f "$(BASE_DIR)/voices.json" ]; then export VOICE_NOTIFY_VOICES_CONFIG="$(BASE_DIR)/voices.json"; fi; \

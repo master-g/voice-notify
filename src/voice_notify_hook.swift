@@ -214,6 +214,17 @@ private func hasClaudeBackgroundTasks(_ json: [String: Any]) -> Bool {
     !((json["background_tasks"] as? [Any]) ?? []).isEmpty
 }
 
+/// The voice-summary mod sets VOICE_NOTIFY_SUMMARY=1 while loaded and announces these events itself.
+private func isAnnouncedBySummaryMod(_ json: [String: Any]) -> Bool {
+    guard ProcessInfo.processInfo.environment["VOICE_NOTIFY_SUMMARY"] == "1" else { return false }
+    if (json["notification_type"] as? String)?.lowercased() == "permission_prompt" { return true }
+    switch json["hook_event_name"] as? String {
+    case "Stop", "PermissionRequest": return true
+    case "PreToolUse": return ["AskUserQuestion", "ExitPlanMode"].contains(json["tool_name"] as? String ?? "")
+    default: return false
+    }
+}
+
 private func mapClaudeEvent(_ json: [String: Any]) -> String? {
     if let nt = (json["notification_type"] as? String)?.lowercased(), !nt.isEmpty {
         switch nt {
@@ -335,6 +346,7 @@ if isatty(STDIN_FILENO) == 0 {
             sessionID = sid
         }
         let lowerAgent = agent.lowercased()
+        if lowerAgent == "claude", textOverride == nil, isAnnouncedBySummaryMod(json) { finish() }
         if eventOverride == nil {
             if lowerAgent == "agy" {
                 eventName = mapAgyEvent(json, allowSubagent: allowSubagent)
