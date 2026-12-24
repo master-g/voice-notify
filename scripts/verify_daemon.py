@@ -320,6 +320,27 @@ def check_worker_and_generator_unit() -> None:
         assert gen_mod.reusable_clip({**entry, "f0_med_hz": 150.0}, "fp-a") is None
         assert gen_mod.reusable_clip({**entry, "wav": str(clip) + ".missing"}, "fp-a") is None
 
+        # Targeted --reroll helpers: key validation, legacy clip preservation, and non-repeating seed advance
+        valid_keys = {"claude:stop#0", "agy:stop#1", "codex:error#2"}
+        assert gen_mod.parse_reroll_keys(["claude:stop#0, agy:stop#1", "codex:error#2"], valid_keys) == valid_keys
+        try:
+            gen_mod.parse_reroll_keys(["claude:stop#99"], valid_keys)
+            raise AssertionError("Unknown --reroll key was not rejected!")
+        except ValueError:
+            pass
+        legacy_ok = {"wav": str(clip), "f0_med_hz": 340.0, "voice": "youmiya", "text": "テスト", "seed": 108}
+        assert gen_mod.reroll_preserved_clip(legacy_ok, expected_voice="youmiya", expected_text="テスト") == clip
+        assert gen_mod.reroll_preserved_clip(legacy_ok, expected_voice="other", expected_text="テスト") is None
+        assert gen_mod.reroll_preserved_clip(legacy_ok, expected_voice="youmiya", expected_text="別") is None
+        assert gen_mod.reroll_preserved_clip({**legacy_ok, "f0_med_hz": 180.0}, expected_voice="youmiya", expected_text="テスト") is None
+        assert gen_mod.reroll_start_seed(101, legacy_ok, 37) == 145
+        assert gen_mod.reroll_start_seed(101, None, 37) == 138
+        try:
+            gen_mod.reroll_start_seed(101, legacy_ok, 0)
+            raise AssertionError("Non-positive --seed-offset was not rejected!")
+        except ValueError:
+            pass
+
     # Cache eviction must NEVER delete paths outside cache/runtime, and startup reconciles orphans + perms
     with tempfile.TemporaryDirectory(prefix="vn-h3-") as td:
         base = Path(td) / "base"

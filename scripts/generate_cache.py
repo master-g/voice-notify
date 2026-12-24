@@ -45,6 +45,48 @@ def reusable_clip(entry: dict | None, fingerprint: str) -> Path | None:
     return src if src.is_file() else None
 
 
+def parse_reroll_keys(raw_values: list[str] | None, valid_keys: set[str]) -> set[str]:
+    """Parse comma-separated or repeated --reroll keys and reject unknown entries loudly."""
+    keys: set[str] = set()
+    for raw in raw_values or []:
+        for part in str(raw).split(","):
+            k = part.strip()
+            if k:
+                keys.add(k)
+    unknown = sorted(keys - valid_keys)
+    if unknown:
+        raise ValueError(f"Unknown --reroll key(s): {', '.join(unknown)}")
+    return keys
+
+
+def reroll_preserved_clip(
+    entry: dict | None,
+    *,
+    expected_voice: str,
+    expected_text: str,
+) -> Path | None:
+    """Return an existing verified WAV to preserve untouched during targeted --reroll runs."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("voice") != expected_voice or entry.get("text") != expected_text:
+        return None
+    if float(entry.get("f0_med_hz", 0.0)) < MIN_F0_HZ:
+        return None
+    src = Path(str(entry.get("wav") or ""))
+    return src if src.is_file() else None
+
+
+def reroll_start_seed(default_seed: int, existing_entry: dict | None, seed_offset: int) -> int:
+    """Choose a fresh non-repeating starting seed for a rerolled entry."""
+    if seed_offset <= 0:
+        raise ValueError(f"--seed-offset must be >= 1, got {seed_offset}")
+    if isinstance(existing_entry, dict):
+        prev = existing_entry.get("seed")
+        if isinstance(prev, int) and not isinstance(prev, bool):
+            return prev + seed_offset
+    return default_seed + seed_offset
+
+
 def prune_old_generations(cache_dir: Path, keep_names: set[str], max_keep: int = KEEP_GENERATIONS) -> None:
     gens_dir = cache_dir / "generations"
     if not gens_dir.is_dir():
@@ -130,7 +172,28 @@ def main() -> None:
         action="store_true",
         help="Reuse matching verified WAVs from existing manifest.json into the new immutable generation directory",
     )
+    p.add_argument(
+        "--reroll",
+        action="append",
+        default=[],
+        help="Re-synthesize only the specified key(s) (comma-separated or repeated agent:event#variant) with a new seed, preserving all other clips from manifest.json",
+    )
+    p.add_argument(
+        "--seed-offset",
+        type=int,
+        default=37,
+        help="Positive seed increment applied to --reroll targets (default: 37)",
+    )
     args = p.parse_args()
+
+    valid_keys = {
+        f"{agent}:{event}#{v_idx}"
+        for (agent, event), phrases in PHRASE_VARIANTS.items()
+        for v_idx in range(len(phrases))
+    }
+    reroll_keys = parse_reroll_keys(args.reroll, valid_keys)
+    if reroll_keys and args.seed_offset <= 0:
+        raise ValueError(f"--seed-offset must be >= 1, got {args.seed_offset}")
 
     base_dir = args.base_dir or default_base_dir()
     cache_dir = args.cache_dir or (base_dir / "cache")
@@ -152,7 +215,7 @@ def main() -> None:
     model_label = Path(ckpt).parent.name + "/" + Path(ckpt).name
 
     existing_manifest: dict[str, dict] = {}
-    if args.reuse_existing:
+    if args.reuse_existing or reroll_keys:
         mpath = cache_dir / "manifest.json"
         if mpath.is_file():
             try:
@@ -161,6 +224,10 @@ def main() -> None:
                     existing_manifest = loaded
             except Exception:
                 existing_manifest = {}
+        if reroll_keys and not existing_manifest:
+            raise FileNotFoundError(
+                f"--reroll requires an existing manifest.json under {cache_dir}; run full `make cache` first."
+            )
 
     total_target = sum(len(vs) for vs in PHRASE_VARIANTS.values())
     rt_holder: list = []
@@ -199,6 +266,7 @@ def main() -> None:
                 entry_key = f"{agent}:{event}#{v_idx}"
                 out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
 
+                default_seed = base_seed + v_idx * 7
                 fingerprint = cache_key(
                     model_id=model_id,
                     codec_id=codec_id,
@@ -206,14 +274,28 @@ def main() -> None:
                     ref_wav=prof.ref_wav,
                     text=raw_text,
                     style=prof.style,
-                    seed=base_seed + v_idx * 7,
+                    seed=default_seed,
                     duration_scale=prof.duration_scale,
                 )
-                src_wav = reusable_clip(existing_manifest.get(entry_key), fingerprint)
+                prev_entry = existing_manifest.get(entry_key)
+                if reroll_keys:
+                    if entry_key not in reroll_keys:
+                        src_wav = reroll_preserved_clip(
+                            prev_entry,
+                            expected_voice=prof.name,
+                            expected_text=raw_text,
+                        )
+                    else:
+                        src_wav = None
+                else:
+                    src_wav = reusable_clip(prev_entry, fingerprint)
+
                 if src_wav is not None:
                     shutil.copy2(src_wav, out_wav)
-                    cloned = dict(existing_manifest[entry_key])
+                    cloned = dict(prev_entry)
                     cloned["wav"] = str(out_wav)
+                    if not cloned.get("fingerprint"):
+                        cloned["fingerprint"] = fingerprint
                     manifest[entry_key] = cloned
                     done += 1
                     reused += 1
@@ -222,9 +304,14 @@ def main() -> None:
                 rt = _get_runtime()
                 tmp_wav = out_wav.with_suffix(".tmp.wav")
                 passed = False
+                start_seed = (
+                    reroll_start_seed(default_seed, prev_entry, args.seed_offset)
+                    if entry_key in reroll_keys
+                    else default_seed
+                )
 
                 for attempt in range(4):
-                    seed = base_seed + v_idx * 7 + attempt
+                    seed = start_seed + attempt
                     res = rt.synthesize(
                         SamplingRequest(
                             text=raw_text,
