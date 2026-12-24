@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.voice-notify-tts</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__VENV_PY__</string>
+        <string>__REPO_DIR__/scripts/tts_worker.py</string>
+        <string>--base-dir</string>
+        <string>__BASE_DIR__</string>
+        <string>--model</string>
+        <string>__TTS_MODEL__</string>
+        <string>--codec</string>
+        <string>__TTS_CODEC__</string>
+        <string>--idle-unload-sec</string>
+        <string>__IDLE_UNLOAD__</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HF_HUB_OFFLINE</key>
+        <string>1</string>
+        <key>HF_HOME</key>
+        <string>__HF_HOME__</string>
+        <key>VOICE_NOTIFY_BASE_DIR</key>
+        <string>__BASE_DIR__</string>
+    </dict>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/voice-notify-tts.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/voice-notify-tts.log</string>
+</dict>
+</plist>

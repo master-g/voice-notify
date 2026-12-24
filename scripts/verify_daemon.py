@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""End-to-end dry-run verification & audit regression suite for voice-notifyd, voice-notify-hook,
+tts_worker.py, and generate_cache.py.
+"""
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import importlib.util
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DAEMON_BIN = REPO / "build" / "voice-notifyd"
+HOOK_BIN = REPO / "build" / "voice-notify-hook"
+WORKER_PY = REPO / "scripts" / "tts_worker.py"
+GEN_CACHE_PY = REPO / "scripts" / "generate_cache.py"
+CHECK_SOCKS_PY = REPO / "scripts" / "check_sockets.py"
+
+
+def send_uds_raw(sock_path: str, raw_bytes: bytes, timeout: float = 2.0, chunk_size: int | None = None, delay: float = 0.0) -> bytes:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+        cli.settimeout(timeout)
+        cli.connect(sock_path)
+        if chunk_size is None:
+            cli.sendall(raw_bytes)
+        else:
+            for i in range(0, len(raw_bytes), chunk_size):
+                cli.sendall(raw_bytes[i : i + chunk_size])
+                if delay > 0:
+                    time.sleep(delay)
+        if not raw_bytes.endswith(b"\n"):
+            cli.shutdown(socket.SHUT_WR)
+        buf = bytearray()
+        while True:
+            part = cli.recv(4096)
+            if not part:
+                break
+            buf.extend(part)
+            if b"\n" in part:
+                break
+        return bytes(buf)
+
+
+def send_uds(sock_path: str, payload: dict, timeout: float = 2.0) -> dict:
+    raw = send_uds_raw(sock_path, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"), timeout=timeout)
+    assert raw, f"Empty response from {sock_path}"
+    return json.loads(raw.decode("utf-8"))
+
+
+class MockTTSServer:
+    """Controllable local mock for <base_dir>/tts.sock with deterministic gate support."""
+
+    def __init__(self, sock_path: Path, wav_path: Path):
+        self.sock_path = sock_path
+        self.wav_path = wav_path
+        self.running = True
+        self.requests: list[dict] = []
+        self.mode = "ok"  # ok | low_f0 | slow | error | gated
+        self.gate_entered = threading.Event()
+        self.gate_release = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if sock_path.exists():
+            sock_path.unlink()
+        self._srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        self._srv.listen(16)
+        self._srv.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while self.running:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                conn.settimeout(5.0)
+                buf = bytearray()
+                while len(buf) < 16_384:
+                    part = conn.recv(4096)
+                    if not part:
+                        break
+                    buf.extend(part)
+                    if b"\n" in part:
+                        break
+                raw = buf.decode("utf-8").strip()
+                if not raw:
+                    return
+                req = json.loads(raw)
+                self.requests.append(req)
+                if self.mode == "gated":
+                    self.gate_entered.set()
+                    self.gate_release.wait(timeout=5.0)
+                    resp = {
+                        "status": "ok",
+                        "wav": str(self.wav_path),
+                        "voice": "default",
+                        "f0_med_hz": 355.0,
+                        "cache_hit": False,
+                        "synth_ms": 25.0,
+                    }
+                elif self.mode == "slow":
+                    time.sleep(0.8)
+                    resp = {"status": "ok", "wav": str(self.wav_path), "voice": "default", "f0_med_hz": 350.0, "cache_hit": False, "synth_ms": 800.0}
+                elif self.mode == "low_f0":
+                    resp = {"status": "ok", "wav": str(self.wav_path), "voice": "bad", "f0_med_hz": 150.0, "cache_hit": False, "synth_ms": 12.0}
+                elif self.mode == "error":
+                    resp = {"status": "error", "error": "mock_boom"}
+                else:
+                    hit = req.get("text") != "動的テストです。"
+                    resp = {
+                        "status": "ok",
+                        "wav": str(self.wav_path),
+                        "voice": "default",
+                        "f0_med_hz": 355.0,
+                        "cache_hit": hit,
+                        "synth_ms": 0.0 if hit else 42.0,
+                    }
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.running = False
+        self.gate_release.set()
+        self._srv.close()
+        self._thread.join(timeout=2.0)
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+
+
+def read_logs(log_path: Path) -> list[dict]:
+    if not log_path.exists():
+        return []
+    return [json.loads(line) for line in log_path.read_text("utf-8").splitlines() if line.strip()]
+
+
+def wait_for_log(log_path: Path, predicate, timeout: float = 4.0, desc: str = "log predicate") -> list[dict]:
+    """Strictly raise AssertionError on timeout instead of silently returning stale logs."""
+    deadline = time.monotonic() + timeout
+    rows: list[dict] = []
+    while time.monotonic() < deadline:
+        rows = read_logs(log_path)
+        if predicate(rows):
+            return rows
+        time.sleep(0.03)
+    rows = read_logs(log_path)
+    if predicate(rows):
+        return rows
+    tail = rows[-10:]
+    raise AssertionError(f"wait_for_log timed out after {timeout:.2f}s waiting for: {desc}\nLast logs: {json.dumps(tail, ensure_ascii=False)}")
+
+
+def load_module(name: str, path: Path):
+    if str(path.parent) not in sys.path:
+        sys.path.insert(0, str(path.parent))
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_worker_and_generator_unit() -> None:
+    # 0a. Verify wait_for_log actually fails on a permanently false predicate
+    with tempfile.TemporaryDirectory(prefix="vn-wfl-") as td:
+        raised = False
+        try:
+            wait_for_log(Path(td) / "missing.jsonl", lambda _rs: False, timeout=0.08, desc="must fail")
+        except AssertionError:
+            raised = True
+        assert raised, "wait_for_log did NOT raise AssertionError on timeout!"
+
+    # 0b. AST check: zero jieba/pypinyin in tts_worker.py and generate_cache.py
+    banned = {"jieba", "pypinyin"}
+    for py_path in (WORKER_PY, GEN_CACHE_PY):
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in banned, f"Banned import in {py_path.name}: {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = (node.module or "").split(".")[0]
+                assert mod_name not in banned, f"Banned import in {py_path.name}: {mod_name}"
+
+    worker_mod = load_module("tts_worker", WORKER_PY)
+    gen_mod = load_module("generate_cache", GEN_CACHE_PY)
+
+    # 0c. Inline v5 tag injection defense + voice config + phrase contracts
+    assert worker_mod.sanitize_fragment("[whisper]hello<soft>world</soft>[male]") == "helloworld"
+    builtin_cfg = worker_mod.builtin_voice_config()
+    assert builtin_cfg.default_voice == "default"
+    assert "alt" in builtin_cfg.voices
+    assert builtin_cfg.voices["default"].duration_scale == 1.10
+
+    for (agent, event), phrases in worker_mod.PHRASE_VARIANTS.items():
+        assert 5 <= len(phrases) <= 8, f"Expected 5-8 variants for {agent}:{event}, got {len(phrases)}"
+        assert len(set(phrases)) == len(phrases), f"Duplicate phrase in {agent}:{event}"
+        expected_label = worker_mod.HARNESS_LABEL_JA[agent]
+        for ph in phrases:
+            assert expected_label in ph, f"Missing harness label {expected_label} in {agent}:{event}: {ph}"
+            assert "！" not in ph, f"Disallowed exclamation mark in {agent}:{event}: {ph}"
+
+    assert worker_mod.render_phrase("claude", "permission_prompt", tool="Bash") == "クロードがコマンド実行の許可をお待ちしています。"
+    assert worker_mod.render_phrase("agy", "stop", project="voice-notify") == "voice notify、アンティグラビティのタスクが完了しました。"
+
+    # Missing scenario fallback must NEVER borrow another harness's name
+    herdr_stop = worker_mod.render_phrase("herdr", "stop")
+    assert "アンティグラビティ" not in herdr_stop and "ハーダー" in herdr_stop, f"Bad herdr fallback: {herdr_stop}"
+    unknown_stop = worker_mod.render_phrase("mystery", "stop")
+    assert "アンティグラビティ" not in unknown_stop and unknown_stop == "作業が完了しました。", f"Bad unknown fallback: {unknown_stop}"
+
+    # External voices.json loading + style safety validation
+    with tempfile.TemporaryDirectory(prefix="vn-vcfg-") as td:
+        bdir = Path(td)
+        fake_ref = bdir / "ref.wav"
+        fake_ref.write_bytes(b"RIFF")
+        (bdir / "voices.json").write_text(
+            json.dumps(
+                {
+                    "default_voice": "studio_a",
+                    "voice_by_agent": {"claude": "studio_a", "agy": "studio_b"},
+                    "voices": {
+                        "studio_a": {"ref_wav": str(fake_ref), "style": "Clear polite announcer tone.", "duration_scale": 1.1, "seed": 101},
+                        "studio_b": {"ref_wav": str(fake_ref), "style": "Bright polite announcer tone.", "duration_scale": 1.0, "seed": 42},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_cfg = worker_mod.load_voice_config(bdir)
+        assert loaded_cfg.resolve_voice("claude").name == "studio_a"
+        assert loaded_cfg.resolve_voice("agy").name == "studio_b"
+
+        bad_cfg = bdir / "bad_voices.json"
+        bad_cfg.write_text(json.dumps({"voices": {"bad": {"ref_wav": str(fake_ref), "style": "whisper soft tone"}}}), encoding="utf-8")
+        try:
+            worker_mod.load_voice_config(bdir, explicit_path=bad_cfg)
+            raise AssertionError("Expected disallowed style token to raise ValueError")
+        except ValueError:
+            pass
+
+    # Cache key varies with codec_id, ref_wav, and duration_scale
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        f.write(b"1234")
+        tmp_ref = Path(f.name)
+    try:
+        k1 = worker_mod.cache_key(model_id="m1", codec_id="c1", voice="default", ref_wav=str(tmp_ref), text="テスト", style="s", seed=101, duration_scale=1.0)
+        k_codec = worker_mod.cache_key(model_id="m1", codec_id="c2", voice="default", ref_wav=str(tmp_ref), text="テスト", style="s", seed=101, duration_scale=1.0)
+        k_ds = worker_mod.cache_key(model_id="m1", codec_id="c1", voice="default", ref_wav=str(tmp_ref), text="テスト", style="s", seed=101, duration_scale=1.10)
+        assert k1 != k_codec, "cache_key did not vary with codec_id!"
+        assert k1 != k_ds, "cache_key did not vary with duration_scale!"
+        tmp_ref.write_bytes(b"12345678")
+        k2 = worker_mod.cache_key(model_id="m1", codec_id="c1", voice="default", ref_wav=str(tmp_ref), text="テスト", style="s", seed=101, duration_scale=1.0)
+        assert k1 != k2, "cache_key did not invalidate when reference WAV changed!"
+    finally:
+        tmp_ref.unlink(missing_ok=True)
+
+    # Cache eviction must NEVER delete paths outside cache/runtime, and startup reconciles orphans + perms
+    with tempfile.TemporaryDirectory(prefix="vn-h3-") as td:
+        base = Path(td) / "base"
+        outside = Path(td) / "outside_secret.wav"
+        outside.write_bytes(b"KEEP_ME")
+        rt_dir = base / "cache" / "runtime"
+        rt_dir.mkdir(parents=True)
+
+        valid_k1 = "a" * 24
+        valid_k2 = "b" * 24
+        (rt_dir / f"{valid_k1}.wav").write_bytes(b"RIFF1")
+        (rt_dir / f"{valid_k2}.wav").write_bytes(b"RIFF2")
+        orphan = rt_dir / ("c" * 24 + ".wav")
+        orphan.write_bytes(b"ORPHAN")
+        stale_tmp = rt_dir / ("d" * 24 + ".tmp.wav")
+        stale_tmp.write_bytes(b"TMP")
+
+        poisoned_index = {
+            valid_k1: {"wav": str(outside), "last_used_at": 1.0, "f0_med_hz": 350.0},
+            valid_k2: {"wav": str(rt_dir / f"{valid_k2}.wav"), "last_used_at": 2.0, "f0_med_hz": 350.0},
+            "../../outside_secret": {"wav": str(outside), "last_used_at": 0.5, "f0_med_hz": 350.0},
+        }
+        (rt_dir / "index.json").write_text(json.dumps(poisoned_index), encoding="utf-8")
+
+        w = worker_mod.TTSWorker(
+            base_dir=base,
+            sock_path=base / "tts.sock",
+            model_path="/nonexistent/model.safetensors",
+            codec_path="/nonexistent/weights.pth",
+            idle_unload_sec=60.0,
+            preload=False,
+            max_cache_items=1,
+        )
+        assert outside.exists(), "Cache eviction deleted a file outside cache/runtime!"
+        assert not (rt_dir / f"{valid_k1}.wav").exists(), "Oldest managed WAV should have been evicted"
+        assert (rt_dir / f"{valid_k2}.wav").exists(), "Newest managed WAV should remain"
+        assert not orphan.exists() and not stale_tmp.exists(), "Orphan/tmp WAVs should be reconciled on startup"
+        assert (os.stat(rt_dir).st_mode & 0o777) == 0o700
+        assert (os.stat(rt_dir / "index.json").st_mode & 0o777) == 0o600
+        assert list(w._meta.keys()) == [valid_k2]
+
+    # Idle unload timestamp initialized on preload AND on inference exception; NOT refreshed by disk cache hit
+    with tempfile.TemporaryDirectory(prefix="vn-m9-") as td:
+        base = Path(td)
+        fake_ref = base / "ref.wav"
+        fake_ref.write_bytes(b"RIFF")
+        (base / "voices.json").write_text(
+            json.dumps(
+                {
+                    "default_voice": "default",
+                    "voice_by_agent": {"claude": "default"},
+                    "voices": {"default": {"ref_wav": str(fake_ref), "style": worker_mod.DEFAULT_STYLE_CAPTION, "duration_scale": 1.1, "seed": 101}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        w = worker_mod.TTSWorker(
+            base_dir=base,
+            sock_path=base / "tts.sock",
+            model_path="/nonexistent/model.safetensors",
+            codec_path="/nonexistent/weights.pth",
+            idle_unload_sec=0.05,
+            preload=False,
+        )
+
+        class DummyRT:
+            def __init__(self, should_fail=False):
+                self.unloaded = False
+                self.should_fail = should_fail
+
+            def synthesize(self, _req):
+                if self.should_fail:
+                    raise RuntimeError("boom")
+                raise RuntimeError("unused")
+
+            def unload(self):
+                self.unloaded = True
+
+        # Case 1: preload sets monotonic timestamp and unloads after idle_unload_sec
+        rt1 = DummyRT()
+        w._rt = rt1
+        w._model_last_used = time.monotonic() - 0.1
+        assert w._maybe_idle_unload_once() is True and rt1.unloaded and w._rt is None
+
+        # Case 2: disk cache hit does NOT refresh _model_last_used
+        k_hit = worker_mod.cache_key(
+            model_id=w.model_id,
+            codec_id=w.codec_id,
+            voice="default",
+            ref_wav=str(fake_ref),
+            text="キャッシュテスト。",
+            style=worker_mod.DEFAULT_STYLE_CAPTION,
+            seed=101,
+            duration_scale=1.10,
+        )
+        (w.cache_dir / f"{k_hit}.wav").write_bytes(b"RIFF")
+        w._meta[k_hit] = {"wav": str(w.cache_dir / f"{k_hit}.wav"), "f0_med_hz": 350.0, "duration_s": 1.0, "last_used_at": time.time()}
+        rt2 = DummyRT()
+        w._rt = rt2
+        old_stamp = time.monotonic() - 10.0
+        w._model_last_used = old_stamp
+        res_hit = w.synthesize({"agent": "claude", "event": "stop", "text": "キャッシュテスト。"})
+        assert res_hit["status"] == "ok" and res_hit["cache_hit"] is True
+        assert w._model_last_used == old_stamp, "Disk cache hit must not refresh _model_last_used!"
+        assert w._maybe_idle_unload_once() is True and rt2.unloaded
+
+        # Case 3: exception during inference still stamps _model_last_used so watchdog unloads
+        rt3 = DummyRT(should_fail=True)
+        w._ensure_runtime = lambda: (setattr(w, "_rt", rt3), setattr(w, "_model_last_used", 0.0))[0] or 0.0
+        res_err = w.synthesize({"agent": "claude", "event": "stop", "text": "失敗テスト。"})
+        assert res_err["status"] == "error" and w._model_last_used > 0.0
+        time.sleep(0.07)
+        assert w._maybe_idle_unload_once() is True and rt3.unloaded
+
+    # Missing ref_wav returns clean error without loading MPS
+    with tempfile.TemporaryDirectory(prefix="vn-noref-") as td:
+        base = Path(td)
+        w = worker_mod.TTSWorker(
+            base_dir=base,
+            sock_path=base / "tts.sock",
+            model_path="/nonexistent/model.safetensors",
+            codec_path="/nonexistent/weights.pth",
+            idle_unload_sec=60.0,
+            preload=False,
+        )
+        res_noref = w.synthesize({"agent": "claude", "event": "stop", "text": "テスト。"})
+        assert res_noref["status"] == "error" and res_noref["error"].startswith("missing_ref_wav:"), res_noref
+
+    # Immutable generation publish leaves previous manifest & WAVs completely intact on mid-batch failure
+    with tempfile.TemporaryDirectory(prefix="vn-m7-") as td:
+        cdir = Path(td) / "cache"
+
+        def build_gen1(gdir: Path) -> dict[str, dict]:
+            wav = gdir / "clip.wav"
+            wav.write_bytes(b"GEN1_WAV")
+            return {"claude:stop#0": {"wav": str(wav), "f0_med_hz": 350.0}}
+
+        mpath = gen_mod.publish_generation(cdir, build_gen1, gen_id="20260101-000001")
+        gen1_manifest = json.loads(mpath.read_text("utf-8"))
+        gen1_wav = Path(gen1_manifest["claude:stop#0"]["wav"])
+        assert gen1_wav.read_bytes() == b"GEN1_WAV"
+
+        def build_gen2_fail(gdir: Path) -> dict[str, dict]:
+            (gdir / "clip.wav").write_bytes(b"PARTIAL_BAD")
+            raise RuntimeError("simulated crash at clip 60/100")
+
+        failed = False
+        try:
+            gen_mod.publish_generation(cdir, build_gen2_fail, gen_id="20260101-000002")
+        except RuntimeError:
+            failed = True
+        assert failed
+        assert json.loads(mpath.read_text("utf-8")) == gen1_manifest
+        assert gen1_wav.read_bytes() == b"GEN1_WAV"
+        assert not (cdir / "generations" / "20260101-000002").exists(), "Failed staging generation should be cleaned up"
+
+
+def check_real_tts_worker_ipc() -> None:
+    """Spawn real scripts/tts_worker.py (without loading MPS) to verify 0600 socket, framing, flock, schema."""
+    with tempfile.TemporaryDirectory(prefix="vn-rtw-") as td:
+        base = Path(td)
+        sock = base / "tts.sock"
+        proc = subprocess.Popen(
+            [sys.executable, str(WORKER_PY), "--base-dir", str(base), "--model", "/nonexistent/model.safetensors", "--idle-unload-sec", "60"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if sock.exists():
+                    break
+                time.sleep(0.05)
+            assert sock.exists(), "Real tts_worker.py socket did not appear"
+            assert (os.stat(sock).st_mode & 0o777) == 0o600, "Real tts.sock must be 0600"
+
+            pong = send_uds(str(sock), {"op": "ping"})
+            assert pong["status"] == "ok" and pong["loaded"] is False and pong["default_voice"] == "default", pong
+
+            # Fragmented JSONL frame succeeds; incomplete/oversized rejected
+            frag_raw = send_uds_raw(str(sock), b'{"op": "ping"}\n', chunk_size=3, delay=0.01)
+            assert json.loads(frag_raw.decode("utf-8"))["status"] == "ok"
+            inc_raw = send_uds_raw(str(sock), b'{"op":"ping"}')
+            assert json.loads(inc_raw.decode("utf-8"))["status"] == "incomplete_frame", inc_raw
+            big_raw = send_uds_raw(str(sock), b'{"op":"ping","pad":"' + (b"x" * 20_000) + b'"}\n')
+            assert json.loads(big_raw.decode("utf-8"))["status"] == "frame_too_large", big_raw
+
+            # Strict request validation
+            bad_cases = [
+                b"[1, 2, 3]\n",
+                b'{"op":"exec"}\n',
+                b'{"op":"synthesize","voice":"evil_voice"}\n',
+                b'{"op":"synthesize","style":"whisper male"}\n',
+                b'{"op":"synthesize","duration_scale":9.5}\n',
+                b'{"op":"synthesize","duration_scale":true}\n',
+                b'{"op":"synthesize","seed":"abc"}\n',
+            ]
+            for raw_req in bad_cases:
+                resp = json.loads(send_uds_raw(str(sock), raw_req).decode("utf-8"))
+                assert resp["status"] == "bad_request", f"Expected bad_request for {raw_req!r}, got {resp}"
+
+            # Second worker instance against same base-dir fails cleanly without clobbering first socket
+            dup = subprocess.run(
+                [sys.executable, str(WORKER_PY), "--base-dir", str(base), "--model", "/nonexistent/model.safetensors"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3.0,
+            )
+            assert dup.returncode != 0, "Duplicate tts_worker instance should have been blocked by flock!"
+            assert send_uds(str(sock), {"op": "ping"})["status"] == "ok", "First tts_worker socket was disrupted!"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
+def check_prod_daemon_security_and_locks() -> None:
+    """Verify production rejects sim_route, daemon flock, and non-socket unlink refusal."""
+    with tempfile.TemporaryDirectory(prefix="vn-prod-") as td:
+        base = Path(td)
+        sock = base / "notify.sock"
+        log_path = base / "logs" / "daemon.jsonl"
+
+        sock.write_text("NOT_A_SOCKET", encoding="utf-8")
+        bad_start = subprocess.run(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=3.0,
+        )
+        assert bad_start.returncode != 0, "Daemon should refuse to unlink regular file at sockPath!"
+        assert sock.read_text("utf-8") == "NOT_A_SOCKET"
+        sock.unlink()
+
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(50):
+                if sock.exists():
+                    break
+                time.sleep(0.05)
+            assert sock.exists(), "Prod daemon socket did not appear"
+
+            ping = send_uds(str(sock), {"agent": "claude", "event": "ping"})
+            assert ping["allow_sim_route"] is False and "mic_state" in ping
+
+            r1 = send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-a", "sim_route": "airpods_ok", "dry_run": False})
+            r2 = send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-b", "sim_route_post": "airpods_ok", "dry_run": True})
+            assert r1["status"] == "sim_route_disabled", r1
+            assert r2["status"] == "sim_route_disabled", r2
+            rows = wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "sim_route_rejected") >= 2,
+                desc="sim_route_rejected logs",
+            )
+            assert not any(r.get("action") in ("played", "dry_run_play") for r in rows)
+
+            dup = subprocess.run(
+                [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=3.0,
+            )
+            assert dup.returncode != 0, "Duplicate voice-notifyd should be blocked by flock!"
+            assert send_uds(str(sock), {"agent": "claude", "event": "ping"})["status"] == "ok"
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
+def main() -> None:
+    # 0. Static + unit checks
+    check_worker_and_generator_unit()
+    subprocess.check_call(["python3", "-m", "py_compile", str(WORKER_PY), str(GEN_CACHE_PY), str(CHECK_SOCKS_PY)])
+
+    # Check --check-route schema includes fail-closed mic_state
+    route_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route"]).decode("utf-8"))
+    assert "mic_state" in route_out["input"] and "allowed" in route_out, route_out
+
+    # 1. Real TTSWorker IPC tests
+    check_real_tts_worker_ipc()
+
+    # 2. Production daemon security tests
+    check_prod_daemon_security_and_locks()
+
+    # 3. Full end-to-end test suite with --allow-sim-route
+    with tempfile.TemporaryDirectory(prefix="vn-test-") as tmp:
+        base = Path(tmp)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        fake_wav_0 = cache_dir / "fake_v0.wav"
+        fake_wav_1 = cache_dir / "fake_v1.wav"
+        fake_wav_2 = cache_dir / "fake_v2.wav"
+        for fw in (fake_wav_0, fake_wav_1, fake_wav_2):
+            fw.write_bytes(b"RIFF")
+        rt_wav = cache_dir / "rt_ok.wav"
+        rt_wav.write_bytes(b"RIFF")
+
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "v0", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:stop#1": {"agent": "claude", "event": "stop", "voice": "default", "text": "v1", "wav": str(fake_wav_1), "duration_s": 1.0, "f0_med_hz": 355.0},
+            "claude:stop#2": {"agent": "claude", "event": "stop", "voice": "default", "text": "v2", "wav": str(fake_wav_2), "duration_s": 1.0, "f0_med_hz": 360.0},
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 340.0},
+            "claude:needs_input#0": {"agent": "claude", "event": "needs_input", "voice": "default", "text": "input", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 345.0},
+            "claude:error#0": {"agent": "claude", "event": "error", "voice": "default", "text": "err", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:bad_low#0": {"agent": "claude", "event": "bad_low", "voice": "bad", "text": "no", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 120.0},
+            "agy:stop#0": {"agent": "agy", "event": "stop", "voice": "default", "text": "ok", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 370.0},
+            "agy:needs_input#0": {"agent": "agy", "event": "needs_input", "voice": "default", "text": "input", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 365.0},
+            "agy:error#0": {"agent": "agy", "event": "error", "voice": "default", "text": "err", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 375.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        tts_sock = base / "tts.sock"
+        log_path = base / "logs" / "daemon.jsonl"
+        mock_tts = MockTTSServer(tts_sock, rt_wav)
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--tts-timeout", "0.35", "--allow-sim-route"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(50):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "Daemon socket did not appear"
+            mode = os.stat(sock).st_mode & 0o777
+            assert mode == 0o600, f"Expected 0600 socket, got {oct(mode)}"
+
+            # 3.1 Manifest double F0 gate rejected low-F0 clip (9 valid / 10 total, 7 pools)
+            ping = send_uds(sock, {"agent": "claude", "event": "ping"})
+            assert ping["clips"] == 9 and ping["pools"] == 7 and ping["tts_sock_present"] is True and ping["allow_sim_route"] is True
+
+            # 3.2 sim_route with dry_run=False STILL forces dry_run_play (never real audio)
+            r_h1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "h1-force-dry", "sim_route": "airpods_ok", "dry_run": False})
+            assert r_h1["status"] == "enqueued"
+            rows = wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "h1-force-dry" and r.get("action") == "dry_run_play" for r in rs),
+                desc="h1-force-dry dry_run_play",
+            )
+            assert not any(r.get("session") == "h1-force-dry" and r.get("action") == "played" for r in rows)
+
+            # 3.3 Swift daemon framing: fragmented multi-byte UTF-8 JSONL, incomplete_frame, frame_too_large
+            frag_payload = (json.dumps({"agent": "claude", "event": "stop", "session": "m1-frag", "text": "日本語テスト。", "sim_route": "airpods_ok", "dry_run": True}, ensure_ascii=False) + "\n").encode("utf-8")
+            frag_resp = json.loads(send_uds_raw(sock, frag_payload, chunk_size=5, delay=0.005).decode("utf-8"))
+            assert frag_resp["status"] == "enqueued", frag_resp
+            wait_for_log(log_path, lambda rs: any(r.get("session") == "m1-frag" and r.get("action") == "dry_run_play" for r in rs), desc="m1-frag play")
+
+            inc_resp = json.loads(send_uds_raw(sock, b'{"agent":"claude","event":"ping"}').decode("utf-8"))
+            assert inc_resp["status"] == "incomplete_frame", inc_resp
+            big_resp = json.loads(send_uds_raw(sock, b'{"agent":"claude","event":"ping","pad":"' + (b"a" * 20_000) + b'"}\n').decode("utf-8"))
+            assert big_resp["status"] == "frame_too_large", big_resp
+
+            # 3.4 All 5 blocked routes (including mic_unknown) blocked before playback & before TTS!
+            reqs_before = len(mock_tts.requests)
+            for sim in ("speakers", "hdmi", "virt", "airpods_call", "mic_unknown"):
+                r = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"blk-{sim}", "sim_route": sim, "dry_run": True})
+                assert r["status"] == "enqueued", f"Expected fast enqueue, got {r}"
+
+            rows = wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "blocked_preplay" and str(r.get("session", "")).startswith("blk-")) == 5,
+                desc="5 blocked_preplay routes",
+            )
+            assert any(r.get("session") == "blk-mic_unknown" and "blocked_mic_unknown" in str(r.get("reason")) for r in rows)
+            assert len(mock_tts.requests) == reqs_before, "Blocked route must not invoke runtime TTS!"
+
+            # 3.5 Static multi-variant fast-path: strictly assert 4 plays, 0 TTS calls, 0 consecutive repeats
+            for idx in range(4):
+                r = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"rot-{idx}", "sim_route": "airpods_ok", "dry_run": True})
+                assert r["status"] == "enqueued"
+            rows = wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("rot-")) == 4,
+                desc="4 static pool rotations",
+            )
+            pool_plays = [r for r in rows if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("rot-")]
+            assert len(pool_plays) == 4, f"Expected exactly 4 pool plays, got {len(pool_plays)}"
+            assert all(r.get("source") == "cache_pool" for r in pool_plays)
+            assert len(mock_tts.requests) == reqs_before, "Static fast-path must NOT wake runtime TTS!"
+            for a, b in zip(pool_plays, pool_plays[1:]):
+                assert a["wav"] != b["wav"], f"Consecutive variant repeated: {a['wav']}"
+
+            # 3.6 Dedup isolation + distinct tools in same session do NOT mask each other
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "dedup_dropped"
+            assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Edit", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+
+            # 3.7 Post-synthesis route race guard
+            assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "race1", "sim_route": "airpods_ok", "sim_route_post": "speakers", "dry_run": True})["status"] == "enqueued"
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "race1" and r.get("action") == "blocked_post_synth" and r.get("source") == "runtime" for r in rs),
+                desc="post-synth route block",
+            )
+
+            # 3.8 Dynamic text cache miss
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "dyn1", "text": "動的テストです。", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "dyn1" and r.get("action") == "dry_run_play" and r.get("source") == "runtime" and r.get("cache_hit") is False for r in rs),
+                desc="dynamic cache miss",
+            )
+
+            # 3.9 Runtime low-F0 rejected by daemon gate -> fallback to cache
+            mock_tts.mode = "low_f0"
+            assert send_uds(sock, {"agent": "claude", "event": "error", "project": "demo", "session": "low1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("action") == "tts_rejected_gate" for r in rs)
+                and any(r.get("session") == "low1" and r.get("action") == "dry_run_play" and r.get("source") == "cache" for r in rs),
+                desc="low-F0 rejection & fallback",
+            )
+
+            # Warm up hook binary once
+            missing_sock = str(base / "nonexistent.sock")
+            subprocess.check_output([str(HOOK_BIN), "--agent", "agy", "--sock", missing_sock, "--emit-empty-json"], input=b"{}")
+
+            # Verify VOICE_NOTIFY_BASE_DIR env resolution on hook binary (without --sock)
+            env_with_base = dict(os.environ)
+            env_with_base["VOICE_NOTIFY_BASE_DIR"] = str(base)
+            env_with_base.pop("VOICE_NOTIFY_SOCK", None)
+            subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "claude", "--event", "stop", "--sim-route", "airpods_ok", "--dry-run"],
+                input=json.dumps({"session_id": "env-base-1"}).encode("utf-8"),
+                env=env_with_base,
+            )
+            wait_for_log(log_path, lambda rs: any(r.get("session") == "env-base-1" and r.get("action") == "dry_run_play" for r in rs), desc="VOICE_NOTIFY_BASE_DIR hook delivery")
+
+            # 3.10 Slow TTS worker times out without blocking hook (<100 ms)
+            mock_tts.mode = "slow"
+            t0 = time.perf_counter()
+            out_slow = subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "agy", "--event", "stop", "--project", "slowproj", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
+                input=json.dumps({"conversationId": "slow-c1", "rootConversationId": "slow-c1", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}).encode("utf-8"),
+            )
+            slow_hook_ms = (time.perf_counter() - t0) * 1000.0
+            assert out_slow.decode("utf-8").strip() == "{}"
+            assert slow_hook_ms < 100.0, f"Hook blocked by slow TTS worker: {slow_hook_ms:.1f}ms"
+            wait_for_log(log_path, lambda rs: any(r.get("action") == "tts_timeout_or_bad_response" for r in rs), timeout=3.0, desc="slow TTS timeout")
+
+            # 3.11 Hook with unclosed stdin pipe must NOT hang (exits quickly with {})
+            r_fd, w_fd = os.pipe()
+            try:
+                t0_pipe = time.perf_counter()
+                hook_p = subprocess.Popen(
+                    [str(HOOK_BIN), "--agent", "agy", "--event", "stop", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
+                    stdin=r_fd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                os.close(r_fd)
+                r_fd = -1
+                out_pipe, _ = hook_p.communicate(timeout=1.0)
+                pipe_ms = (time.perf_counter() - t0_pipe) * 1000.0
+                assert hook_p.returncode == 0 and out_pipe.decode("utf-8").strip() == "{}"
+                assert pipe_ms < 250.0, f"Hook stalled on open stdin pipe: {pipe_ms:.1f}ms"
+            finally:
+                if r_fd >= 0:
+                    os.close(r_fd)
+                os.close(w_fd)
+
+            # 3.12 Hook event mapping + combined ERROR+fullyIdle=false test
+            mock_tts.mode = "ok"
+            for payload_in in (
+                {"conversationId": "sub-1", "rootConversationId": "root-1", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+                {"conversationId": "cancel-1", "rootConversationId": "cancel-1", "hookEventName": "Stop", "terminationReason": "USER_CANCELED", "fullyIdle": True},
+                {"conversationId": "bg-1", "rootConversationId": "bg-1", "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": False},
+            ):
+                subprocess.check_output(
+                    [str(HOOK_BIN), "--agent", "agy", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
+                    input=json.dumps(payload_in).encode("utf-8"),
+                )
+            for agent_arg, extra_flags, payload_in in (
+                ("agy", ["--emit-empty-json"], {"conversationId": "ask-1", "rootConversationId": "ask-1", "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question"}}),
+                ("agy", ["--emit-empty-json"], {"conversationId": "err-idle", "rootConversationId": "err-idle", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": True}),
+                ("agy", ["--emit-empty-json"], {"conversationId": "err-bg-l4", "rootConversationId": "err-bg-l4", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": False}),
+                ("claude", [], {"session_id": "cl-idle", "hook_event_name": "Notification", "notification_type": "idle_prompt"}),
+                ("claude", [], {"session_id": "cl-fail", "hook_event_name": "StopFailure"}),
+            ):
+                subprocess.check_output(
+                    [str(HOOK_BIN), "--agent", agent_arg, "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
+                    input=json.dumps(payload_in).encode("utf-8"),
+                )
+            rows = wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "ask-1" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "err-idle" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "err-bg-l4" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-idle" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "cl-fail" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs),
+                timeout=3.0,
+                desc="hook event mapping & ERROR+fullyIdle=false",
+            )
+            for suppressed_sid in ("sub-1", "cancel-1", "bg-1"):
+                assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed agy event leaked: {suppressed_sid}"
+
+            # 3.13 10 concurrent hooks via ThreadPoolExecutor
+            def call_hook(idx: int) -> float:
+                t0_h = time.perf_counter()
+                out = subprocess.check_output(
+                    [str(HOOK_BIN), "--agent", "agy", "--event", "stop", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
+                    input=json.dumps({"conversationId": f"conc-{idx}", "rootConversationId": f"conc-{idx}", "hookEventName": "Stop", "fullyIdle": True}).encode("utf-8"),
+                )
+                ms = (time.perf_counter() - t0_h) * 1000.0
+                assert out.decode("utf-8").strip() == "{}", f"Bad agy output: {out!r}"
+                return ms
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                lats = [f.result() for f in [ex.submit(call_hook, i) for i in range(10)]]
+            assert len(lats) == 10 and max(lats) < 150.0, f"Concurrent hook latency exceeded budget: {lats}"
+            wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("conc-")) == 10,
+                timeout=4.0,
+                desc="10 concurrent hooks drained",
+            )
+
+            # 3.14 Deterministic full-queue priority overflow + dedup rollback on eviction & reject
+            mock_tts.mode = "gated"
+            mock_tts.gate_entered.clear()
+            mock_tts.gate_release.clear()
+
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "project": "holder", "session": "ovf-hold", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert mock_tts.gate_entered.wait(timeout=2.0), "Worker did not enter gated mock_tts"
+
+            for idx in range(5):
+                r = send_uds(sock, {"agent": "claude", "event": "stop", "project": f"p{idx}", "session": f"ovf-s{idx}", "sim_route": "airpods_ok", "dry_run": True})
+                assert r["status"] == "enqueued", r
+
+            r_perm = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "ovf-perm", "sim_route": "airpods_ok", "dry_run": True})
+            assert r_perm["status"] == "enqueued", r_perm
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("action") == "overflow_dropped" and r.get("session") == "ovf-s0" for r in rs),
+                desc="ovf-s0 evicted by ovf-perm",
+            )
+
+            mock_tts.mode = "ok"
+            mock_tts.gate_release.set()
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("action") == "dry_run_play" and r.get("session") == "ovf-perm" and r.get("prio") == 3 for r in rs),
+                timeout=4.0,
+                desc="ovf-perm survived and played",
+            )
+            assert not any(r.get("action") == "dry_run_play" and r.get("session") == "ovf-s0" for r in read_logs(log_path))
+
+            r_retry_evicted = send_uds(sock, {"agent": "claude", "event": "stop", "project": "p0", "session": "ovf-s0", "sim_route": "airpods_ok", "dry_run": True})
+            assert r_retry_evicted["status"] == "enqueued", f"Evicted event was dedup-swallowed: {r_retry_evicted}"
+            wait_for_log(log_path, lambda rs: any(r.get("action") == "dry_run_play" and r.get("session") == "ovf-s0" for r in rs), desc="retried ovf-s0 played")
+
+            mock_tts.mode = "gated"
+            mock_tts.gate_entered.clear()
+            mock_tts.gate_release.clear()
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "project": "holder2", "session": "ovf-hold2", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert mock_tts.gate_entered.wait(timeout=2.0)
+            for idx in range(5):
+                assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": f"T{idx}", "session": f"ovf-hi{idx}", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            r_rej = send_uds(sock, {"agent": "claude", "event": "stop", "project": "lowp", "session": "ovf-low-rej", "sim_route": "airpods_ok", "dry_run": True})
+            assert r_rej["status"] == "overflow_dropped", r_rej
+            mock_tts.mode = "ok"
+            mock_tts.gate_release.set()
+            wait_for_log(log_path, lambda rs: any(r.get("action") == "dry_run_play" and r.get("session") == "ovf-hi4" for r in rs), desc="high-prio queue drained")
+            r_retry_rej = send_uds(sock, {"agent": "claude", "event": "stop", "project": "lowp", "session": "ovf-low-rej", "sim_route": "airpods_ok", "dry_run": True})
+            assert r_retry_rej["status"] == "enqueued", f"Rejected event poisoned dedup: {r_retry_rej}"
+
+            # 3.15 Crashed / missing tts.sock gracefully falls back to cache
+            mock_tts.close()
+            assert send_uds(sock, {"agent": "claude", "event": "needs_input", "project": "offline", "session": "notts-1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "notts-1" and r.get("action") == "dry_run_play" and r.get("source") == "cache" for r in rs),
+                desc="offline tts fallback",
+            )
+
+            # 3.16 SIGPIPE resilience
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw_cli:
+                raw_cli.connect(sock)
+                raw_cli.sendall(b'{"agent":"claude","event":"ping"}\n')
+            time.sleep(0.05)
+            assert send_uds(sock, {"agent": "claude", "event": "ping"})["status"] == "ok", "Daemon died after early client close!"
+
+            # 3.17 Dynamic manifest reload when mtime changes (still enforcing F0 >= 200 Hz)
+            manifest["agy:permission_prompt#0"] = {"agent": "agy", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 360.0}
+            manifest["agy:bad_reload#0"] = {"agent": "agy", "event": "bad_reload", "voice": "bad", "text": "no", "wav": str(fake_wav_0), "duration_s": 1.0, "f0_med_hz": 140.0}
+            time.sleep(0.05)
+            (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            ping_reloaded = send_uds(sock, {"agent": "claude", "event": "ping"})
+            assert ping_reloaded["clips"] == 10 and ping_reloaded["pools"] == 8, f"Expected hot-reload to 10 clips / 8 pools, got {ping_reloaded}"
+
+            # 3.18 Explicit --event override preserved for non-Stop agy PreToolUse
+            subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "agy", "--event", "permission_prompt", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", "--emit-empty-json"],
+                input=json.dumps({"conversationId": "ov-1", "rootConversationId": "ov-1", "hookEventName": "PreToolUse", "toolCall": {"name": "run_command"}}).encode("utf-8"),
+            )
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "ov-1" and r.get("agent") == "agy" and r.get("ev") == "permission_prompt" and r.get("action") == "dry_run_play" for r in rs),
+                desc="agy --event override",
+            )
+
+            # 3.19 Missing notify.sock fail-safe for agy
+            t0_m = time.perf_counter()
+            out_miss = subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "agy", "--event", "stop", "--sock", missing_sock, "--emit-empty-json"],
+                input=b"{}",
+            )
+            miss_ms = (time.perf_counter() - t0_m) * 1000.0
+            assert out_miss.decode("utf-8").strip() == "{}"
+
+            all_rows = read_logs(log_path)
+            dry_plays = [r for r in all_rows if r.get("action") == "dry_run_play"]
+            assert all(r["f0"] >= 200.0 for r in dry_plays)
+
+            print("[PASS] unit & static: zero jieba/pypinyin, voices.json loader, safe eviction, codec key, orphan reconcile, atomic generations, idle unload")
+            print("[PASS] real tts_worker IPC: 0600 socket, JSONL framing, flock, strict schema validation")
+            print("[PASS] production daemon: sim_route disabled + forced dry_run, flock & non-socket guard")
+            print(f"[PASS] daemon socket={oct(mode)}, safe clips={ping['clips']}/10 across {ping['pools']} pools, mic_state={route_out['input']['mic_state']}")
+            print("[PASS] 5 blocked routes (incl. mic_unknown) skipped before TTS & playback")
+            print("[PASS] static multi-variant fast-path: 4/4 pool plays, 0 consecutive repeats, 0 TTS calls")
+            print("[PASS] fragmented UTF-8 JSONL, open-stdin pipe resilience, VOICE_NOTIFY_BASE_DIR, ERROR+fullyIdle=false verified")
+            print("[PASS] deterministic priority overflow & dedup rollback (evicted & rejected retries succeeded)")
+            print(f"[PASS] 10 concurrent agy hooks (ThreadPoolExecutor): avg={sum(lats)/len(lats):.1f}ms, max={max(lats):.1f}ms, stdout='{{}}'")
+            print(f"[PASS] slow-worker hook={slow_hook_ms:.1f}ms, missing-socket hook={miss_ms:.1f}ms, dry_run_play={len(dry_plays)}, all F0 >= 200 Hz")
+        finally:
+            mock_tts.close()
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    main()

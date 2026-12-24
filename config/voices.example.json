@@ -1,0 +1,23 @@
+{
+  "default_voice": "default",
+  "voice_by_agent": {
+    "claude": "default",
+    "agy": "default",
+    "codex": "default",
+    "herdr": "default"
+  },
+  "voices": {
+    "default": {
+      "ref_wav": "~/path/to/your-licensed-voice-ref.wav",
+      "style": "Clear, natural, fluent, polite young female announcer tone.",
+      "duration_scale": 1.1,
+      "seed": 101
+    },
+    "alt": {
+      "ref_wav": "~/path/to/your-secondary-licensed-ref.wav",
+      "style": "Bright, polite, cheerful young female announcer tone.",
+      "duration_scale": 1.0,
+      "seed": 42
+    }
+  }
+}

@@ -1,0 +1,1333 @@
+import AVFoundation
+import CoreAudio
+import Darwin
+import Foundation
+
+// MARK: - Monotonic Clock
+
+private func monotonicNow() -> TimeInterval {
+    Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000.0
+}
+
+// MARK: - CoreAudio Route Gate (in-process, ~7 ms, fail-closed on unknown mic/output)
+
+enum MicrophoneState: Equatable {
+    case idle
+    case busy
+    case unknown(OSStatus)
+
+    var label: String {
+        switch self {
+        case .idle: return "idle"
+        case .busy: return "busy"
+        case .unknown(let st): return "unknown(\(st))"
+        }
+    }
+
+    var isBusy: Bool {
+        if case .busy = self { return true }
+        return false
+    }
+}
+
+struct AudioDeviceSnapshot {
+    let id: AudioDeviceID
+    let status: OSStatus
+    let name: String
+    let uid: String
+    let transport: String
+    let dataSource: String
+    let dataSourceFourCC: String
+    let micState: MicrophoneState
+}
+
+struct RouteVerdict {
+    let allowed: Bool
+    let reason: String
+    let output: AudioDeviceSnapshot
+    let input: AudioDeviceSnapshot
+}
+
+private func defaultDeviceIDWithStatus(selector: AudioObjectPropertySelector) -> (AudioDeviceID, OSStatus) {
+    var deviceID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let st = AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
+    )
+    if st != noErr {
+        return (AudioDeviceID(kAudioObjectUnknown), st)
+    }
+    return (deviceID, noErr)
+}
+
+private func stringProp(_ dev: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String {
+    guard dev != AudioDeviceID(kAudioObjectUnknown) else { return "" }
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+    )
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    if AudioObjectGetPropertyData(dev, &address, 0, nil, &size, &value) == noErr,
+       let str = value?.takeRetainedValue() {
+        return str as String
+    }
+    return ""
+}
+
+private func uint32PropWithStatus(
+    _ dev: AudioDeviceID,
+    _ selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
+) -> (UInt32?, OSStatus) {
+    guard dev != AudioDeviceID(kAudioObjectUnknown) else {
+        return (nil, OSStatus(kAudioHardwareBadDeviceError))
+    }
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain
+    )
+    var val: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    let st = AudioObjectGetPropertyData(dev, &address, 0, nil, &size, &val)
+    return st == noErr ? (val, noErr) : (nil, st)
+}
+
+private func fourCCString(_ t: UInt32?) -> String {
+    guard let t = t else { return "" }
+    let bytes: [UInt8] = [
+        UInt8((t >> 24) & 0xFF), UInt8((t >> 16) & 0xFF),
+        UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF),
+    ]
+    return String(bytes: bytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? String(format: "0x%08x", t)
+}
+
+private func dataSourceInfo(_ dev: AudioDeviceID, scope: AudioObjectPropertyScope) -> (name: String, fourCC: String) {
+    guard var id = uint32PropWithStatus(dev, kAudioDevicePropertyDataSource, scope: scope).0 else { return ("", "") }
+    let code = fourCCString(id)
+    var value: Unmanaged<CFString>?
+    var status: OSStatus = -1
+    withUnsafeMutablePointer(to: &id) { idPtr in
+        withUnsafeMutablePointer(to: &value) { valPtr in
+            var translation = AudioValueTranslation(
+                mInputData: UnsafeMutableRawPointer(idPtr),
+                mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
+                mOutputData: UnsafeMutableRawPointer(valPtr),
+                mOutputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            )
+            var size = UInt32(MemoryLayout<AudioValueTranslation>.size)
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSourceNameForIDCFString,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            status = AudioObjectGetPropertyData(dev, &address, 0, nil, &size, &translation)
+        }
+    }
+    if status == noErr, let str = value?.takeRetainedValue() {
+        return (str as String, code)
+    }
+    return ("", code)
+}
+
+private func transportFourCC(_ t: UInt32?) -> String {
+    let s = fourCCString(t)
+    return s.isEmpty ? "unknown" : s
+}
+
+private let speakerKeywords = [
+    "speaker", "扬声器", "スピーカー", "soundbar", "display", "monitor", "hdmi",
+]
+
+private func looksLikeSpeaker(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    for kw in speakerKeywords {
+        if lower.contains(kw) || name.contains(kw) {
+            return true
+        }
+    }
+    return false
+}
+
+func evaluateRouteSnapshots(output outSnap: AudioDeviceSnapshot, input inSnap: AudioDeviceSnapshot) -> RouteVerdict {
+    if outSnap.status != noErr || outSnap.id == AudioDeviceID(kAudioObjectUnknown) {
+        return RouteVerdict(
+            allowed: false,
+            reason: "blocked_output_unknown:\(outSnap.status)",
+            output: outSnap,
+            input: inSnap
+        )
+    }
+
+    let tr = outSnap.transport
+    let lowerDS = outSnap.dataSource.lowercased()
+    let lowerDSCode = outSnap.dataSourceFourCC.lowercased()
+    let trimmedName = outSnap.name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    // Keep transport allowlist (no forced UID whitelist) while filtering speakers & unnamed USB devices.
+    let isBT = tr == "blue" && !looksLikeSpeaker(trimmedName)
+    let isWiredHP = tr == "bltn" && (lowerDSCode == "hdpn" || lowerDS.contains("headphone") || outSnap.dataSource.contains("耳机"))
+    let isUSB = tr == "usb" && !trimmedName.isEmpty && !looksLikeSpeaker(trimmedName)
+
+    if !(isBT || isWiredHP || isUSB) {
+        return RouteVerdict(allowed: false, reason: "blocked_transport:\(tr):\(outSnap.name)", output: outSnap, input: inSnap)
+    }
+
+    // Fail-closed microphone gate: only explicit .idle is permitted.
+    switch inSnap.micState {
+    case .idle:
+        return RouteVerdict(allowed: true, reason: "headphones_ready", output: outSnap, input: inSnap)
+    case .busy:
+        return RouteVerdict(allowed: false, reason: "blocked_mic_busy:\(inSnap.name)", output: outSnap, input: inSnap)
+    case .unknown(let st):
+        return RouteVerdict(allowed: false, reason: "blocked_mic_unknown:\(st):\(inSnap.name)", output: outSnap, input: inSnap)
+    }
+}
+
+func checkRoute() -> RouteVerdict {
+    let (outID, outStatus) = defaultDeviceIDWithStatus(selector: kAudioHardwarePropertyDefaultOutputDevice)
+    let (inID, inStatus) = defaultDeviceIDWithStatus(selector: kAudioHardwarePropertyDefaultInputDevice)
+    let outDS = dataSourceInfo(outID, scope: kAudioDevicePropertyScopeOutput)
+    let inDS = dataSourceInfo(inID, scope: kAudioDevicePropertyScopeInput)
+
+    let outSnap = AudioDeviceSnapshot(
+        id: outID,
+        status: outStatus,
+        name: stringProp(outID, kAudioDevicePropertyDeviceNameCFString),
+        uid: stringProp(outID, kAudioDevicePropertyDeviceUID),
+        transport: transportFourCC(uint32PropWithStatus(outID, kAudioDevicePropertyTransportType).0),
+        dataSource: outDS.name,
+        dataSourceFourCC: outDS.fourCC,
+        micState: .idle // Never trust output device in_running (false-positive on AirPods!)
+    )
+
+    let micState: MicrophoneState
+    if inStatus != noErr || inID == AudioDeviceID(kAudioObjectUnknown) {
+        let code = inStatus != noErr ? inStatus : OSStatus(kAudioHardwareBadDeviceError)
+        micState = .unknown(code)
+    } else {
+        let (runVal, runStatus) = uint32PropWithStatus(
+            inID,
+            kAudioDevicePropertyDeviceIsRunningSomewhere,
+            scope: kAudioObjectPropertyScopeInput
+        )
+        if runStatus != noErr || runVal == nil {
+            micState = .unknown(runStatus != noErr ? runStatus : OSStatus(kAudioHardwareUnknownPropertyError))
+        } else {
+            micState = (runVal! != 0) ? .busy : .idle
+        }
+    }
+
+    let inSnap = AudioDeviceSnapshot(
+        id: inID,
+        status: inStatus,
+        name: stringProp(inID, kAudioDevicePropertyDeviceNameCFString),
+        uid: stringProp(inID, kAudioDevicePropertyDeviceUID),
+        transport: transportFourCC(uint32PropWithStatus(inID, kAudioDevicePropertyTransportType).0),
+        dataSource: inDS.name,
+        dataSourceFourCC: inDS.fourCC,
+        micState: micState
+    )
+
+    return evaluateRouteSnapshots(output: outSnap, input: inSnap)
+}
+
+// MARK: - Volume, Lock & Socket Framing Safety Helpers
+
+private func ensureVolumeMounted(for path: String) throws {
+    let std = (path as NSString).standardizingPath
+    if std.hasPrefix("/Volumes/") {
+        let comps = std.split(separator: "/")
+        if comps.count >= 2 {
+            let volRoot = "/Volumes/\(comps[1])"
+            var fs = statfs()
+            // Verify volRoot is an actual mounted filesystem (not a stale folder under /Volumes/).
+            guard statfs(volRoot, &fs) == 0 else {
+                throw NSError(
+                    domain: "voice-notifyd",
+                    code: Int(errno),
+                    userInfo: [NSLocalizedDescriptionKey: "Volume not mounted: \(volRoot)"]
+                )
+            }
+            let mountPoint = withUnsafePointer(to: &fs.f_mntonname) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            guard mountPoint == volRoot else {
+                throw NSError(
+                    domain: "voice-notifyd",
+                    code: Int(ENOENT),
+                    userInfo: [NSLocalizedDescriptionKey: "Path is not an active mount point (\(mountPoint)): \(volRoot)"]
+                )
+            }
+        }
+    }
+}
+
+@discardableResult
+private func configureSocketSafety(_ fd: Int32, timeoutSec: TimeInterval) -> Bool {
+    var noSigPipe: Int32 = 1
+    let r1 = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    let clamped = max(0.01, timeoutSec)
+    let wholeSec = Int(clamped)
+    let microSec = Int32((clamped - TimeInterval(wholeSec)) * 1_000_000.0)
+    var tv = timeval(tv_sec: wholeSec, tv_usec: microSec)
+    let r2 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    let r3 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    return r1 == 0 && r2 == 0 && r3 == 0
+}
+
+private enum ReadLineResult {
+    case line(String)
+    case tooLarge
+    case incomplete
+    case timeout
+    case ioError
+}
+
+private func readLineWithDeadline(fd: Int32, maxBytes: Int, deadline: TimeInterval) -> ReadLineResult {
+    var data = Data()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+
+    while true {
+        let remaining = deadline - monotonicNow()
+        if remaining <= 0 {
+            return .timeout
+        }
+        let pollMs = Int32(min(Double(Int32.max), max(1.0, ceil(remaining * 1000.0))))
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let prc = poll(&pfd, 1, pollMs)
+        if prc < 0 {
+            if errno == EINTR { continue }
+            return .ioError
+        }
+        if prc == 0 {
+            return .timeout
+        }
+
+        let toRead = min(chunk.count, (maxBytes + 1) - data.count)
+        let n = read(fd, &chunk, toRead)
+        if n < 0 {
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            return .ioError
+        }
+        if n == 0 {
+            return .incomplete
+        }
+
+        if let nlIdx = chunk[0..<n].firstIndex(of: 0x0A) {
+            if nlIdx > 0 {
+                data.append(contentsOf: chunk[0..<nlIdx])
+            }
+            if data.count > maxBytes {
+                return .tooLarge
+            }
+            guard let line = String(data: data, encoding: .utf8) else {
+                return .ioError
+            }
+            return .line(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        data.append(contentsOf: chunk[0..<n])
+        if data.count > maxBytes {
+            return .tooLarge
+        }
+    }
+}
+
+private func writeAllWithDeadline(fd: Int32, data: Data, deadline: TimeInterval) -> Bool {
+    return data.withUnsafeBytes { rawBuf -> Bool in
+        guard let basePtr = rawBuf.baseAddress else { return true }
+        var offset = 0
+        let total = data.count
+        while offset < total {
+            let remaining = deadline - monotonicNow()
+            if remaining <= 0 { return false }
+            let pollMs = Int32(min(Double(Int32.max), max(1.0, ceil(remaining * 1000.0))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let prc = poll(&pfd, 1, pollMs)
+            if prc < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if prc == 0 { return false }
+
+            let n = write(fd, basePtr.advanced(by: offset), total - offset)
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                return false
+            }
+            if n == 0 { return false }
+            offset += n
+        }
+        return true
+    }
+}
+
+private func connectWithDeadline(fd: Int32, path: String, deadline: TimeInterval) -> Bool {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = path.utf8CString
+    guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+            for i in 0..<bytes.count { dst[i] = bytes[i] }
+        }
+    }
+
+    let origFlags = fcntl(fd, F_GETFL, 0)
+    guard origFlags >= 0, fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) == 0 else { return false }
+    defer { _ = fcntl(fd, F_SETFL, origFlags) }
+
+    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) }
+    }
+    if rc == 0 { return true }
+    guard errno == EINPROGRESS || errno == EAGAIN else { return false }
+
+    while true {
+        let remaining = deadline - monotonicNow()
+        if remaining <= 0 { return false }
+        let pollMs = Int32(min(Double(Int32.max), max(1.0, ceil(remaining * 1000.0))))
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let prc = poll(&pfd, 1, pollMs)
+        if prc < 0 {
+            if errno == EINTR { continue }
+            return false
+        }
+        if prc == 0 { return false }
+        var soErr: Int32 = 0
+        var errLen = socklen_t(MemoryLayout<Int32>.size)
+        if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) != 0 || soErr != 0 {
+            return false
+        }
+        return true
+    }
+}
+
+private func safeUnlinkSocketIfMatch(path: String, expectedDev: dev_t?, expectedIno: ino_t?) throws {
+    var st = stat()
+    if lstat(path, &st) != 0 {
+        if errno == ENOENT { return }
+        throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "lstat failed for \(path)"])
+    }
+    guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+        throw NSError(domain: "voice-notifyd", code: Int(EEXIST), userInfo: [NSLocalizedDescriptionKey: "Refusing to unlink non-socket path: \(path)"])
+    }
+    if let dev = expectedDev, let ino = expectedIno {
+        guard st.st_dev == dev && st.st_ino == ino else { return }
+    }
+    unlink(path)
+}
+
+// MARK: - Daemon State & Event Governor
+
+struct CacheEntry: Codable {
+    let agent: String
+    let event: String
+    let voice: String
+    let text: String
+    let wav: String
+    let duration_s: Double
+    let f0_med_hz: Double
+}
+
+struct RuntimeClip {
+    let wav: String
+    let voice: String
+    let f0MedHz: Double
+    let cacheHit: Bool
+    let synthMs: Double
+}
+
+struct QueuedEvent {
+    let agent: String
+    let event: String
+    let session: String
+    let dedupKey: String
+    let priority: Int
+    let project: String?
+    let tool: String?
+    let text: String?
+    let enqueuedAt: TimeInterval
+    let simulatedRoute: String?
+    let simulatedRoutePost: String?
+    let dryRun: Bool
+}
+
+private func resolveDefaultBaseDir() -> String {
+    if let envDir = ProcessInfo.processInfo.environment["VOICE_NOTIFY_BASE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envDir.isEmpty {
+        return (envDir as NSString).expandingTildeInPath
+    }
+    let cfgPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/voice-notify/base_dir")
+    if let raw = try? String(contentsOfFile: cfgPath, encoding: .utf8) {
+        let firstLine = raw.split(whereSeparator: \.isNewline).first.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !firstLine.isEmpty {
+            return (firstLine as NSString).expandingTildeInPath
+        }
+    }
+    return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/voice-notify")
+}
+
+let defaultBaseDir = resolveDefaultBaseDir()
+let minF0Hz = 200.0
+let ttlSec = 60.0
+let maxQueueSize = 5
+let maxRecentKeys = 256
+let maxReqBytes = 16_384
+let maxTTSRespBytes = 65_536
+let maxConcurrentConns = 32
+let maxLogBytes: UInt64 = 5 * 1024 * 1024
+
+private func eventPriority(_ event: String) -> Int {
+    switch event {
+    case "permission_prompt", "permission_request": return 3
+    case "needs_input", "error", "elicitation", "elicitation_dialog": return 2
+    default: return 1
+    }
+}
+
+private func dedupWindow(for event: String) -> TimeInterval {
+    switch event {
+    case "permission_prompt", "permission_request": return 12.0 // Dedup PermissionRequest + 6s Notification duplicate
+    case "needs_input", "error": return 10.0
+    case "stop": return 10.0
+    default: return 15.0
+    }
+}
+
+final class VoiceNotifyDaemon {
+    let baseDir: String
+    let sockPath: String
+    let lockPath: String
+    let ttsSockPath: String
+    let ttsTimeoutSec: TimeInterval
+    let useTTS: Bool
+    let allowSimRoute: Bool
+    let manifestPath: String
+    let logPath: String
+
+    private var manifestPools: [String: [CacheEntry]] = [:]
+    private var manifestClipCount = 0
+    private var lastVariantIdx: [String: Int] = [:]
+    private var manifestMtime: Date?
+    private let lock = NSLock()
+    private let cond = NSCondition()
+    private let connSem = DispatchSemaphore(value: maxConcurrentConns)
+    private var queue: [QueuedEvent] = []
+    private var recentKeys: [String: TimeInterval] = [:]
+    private var running = true
+    private var serverFD: Int32 = -1
+    private var lockFD: Int32 = -1
+    private var boundSockDev: dev_t? = nil
+    private var boundSockIno: ino_t? = nil
+    private var sigSources: [DispatchSourceSignal] = []
+
+    init(baseDir: String, ttsSockPath: String?, ttsTimeoutSec: TimeInterval, useTTS: Bool, allowSimRoute: Bool) {
+        self.baseDir = baseDir
+        self.sockPath = "\(baseDir)/notify.sock"
+        self.lockPath = "\(baseDir)/.notifyd.lock"
+        self.ttsSockPath = ttsSockPath ?? "\(baseDir)/tts.sock"
+        self.ttsTimeoutSec = ttsTimeoutSec
+        self.useTTS = useTTS
+        self.allowSimRoute = allowSimRoute
+        self.manifestPath = "\(baseDir)/cache/manifest.json"
+        self.logPath = "\(baseDir)/logs/daemon.jsonl"
+    }
+
+    private let logQueue = DispatchQueue(label: "voice-notifyd.log", qos: .utility)
+    private let logLock = NSLock()
+    private let isoFormatter = ISO8601DateFormatter()
+
+    func logAsync(_ fields: [String: Any]) {
+        logQueue.async { [weak self] in self?.log(fields) }
+    }
+
+    func log(_ fields: [String: Any]) {
+        logLock.lock()
+        defer { logLock.unlock() }
+        // Never create directories or write logs if external volume is not actively mounted.
+        guard (try? ensureVolumeMounted(for: logPath)) != nil else { return }
+        var obj = fields
+        obj["ts"] = isoFormatter.string(from: Date())
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let line = String(data: data, encoding: .utf8) else { return }
+        let url = URL(fileURLWithPath: logPath)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
+           let sz = attrs[.size] as? UInt64, sz >= maxLogBytes {
+            let rotated = logPath + ".1"
+            try? FileManager.default.removeItem(atPath: rotated)
+            try? FileManager.default.moveItem(atPath: logPath, toPath: rotated)
+        }
+        if let fh = try? FileHandle(forWritingTo: url) {
+            fh.seekToEndOfFile()
+            fh.write((line + "\n").data(using: .utf8)!)
+            try? fh.close()
+        } else {
+            try? (line + "\n").write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func loadManifestIfNeeded(force: Bool = false) {
+        guard (try? ensureVolumeMounted(for: manifestPath)) != nil else { return }
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: manifestPath))?[.modificationDate] as? Date
+        lock.lock()
+        let unchanged = !force && mtime != nil && mtime == manifestMtime
+        lock.unlock()
+        if unchanged { return }
+
+        let url = URL(fileURLWithPath: manifestPath)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([String: CacheEntry].self, from: data) else {
+            if force {
+                log(["event": "manifest_load_failed", "path": manifestPath])
+            }
+            return
+        }
+        // Double-enforce F0 >= 200 Hz gate at daemon load time!
+        var pools: [String: [(String, CacheEntry)]] = [:]
+        var validCount = 0
+        var rejected = 0
+        for (k, v) in decoded {
+            if v.f0_med_hz >= minF0Hz && FileManager.default.fileExists(atPath: v.wav) {
+                let poolKey = "\(v.agent.lowercased()):\(v.event.lowercased())"
+                pools[poolKey, default: []].append((k, v))
+                validCount += 1
+            } else {
+                rejected += 1
+            }
+        }
+        var sortedPools: [String: [CacheEntry]] = [:]
+        for (pk, items) in pools {
+            sortedPools[pk] = items.sorted { $0.0 < $1.0 }.map { $0.1 }
+        }
+        lock.lock()
+        manifestPools = sortedPools
+        manifestClipCount = validCount
+        manifestMtime = mtime
+        lock.unlock()
+        log(["event": "manifest_loaded", "count": validCount, "pools": sortedPools.count, "rejected": rejected])
+    }
+
+    private func evaluateRoute(simulated: String?) -> (Bool, String, String) {
+        if let sim = simulated, !sim.isEmpty {
+            guard allowSimRoute else {
+                return (false, "blocked_sim_route_disabled", "SIM:Disabled")
+            }
+            switch sim {
+            case "airpods_ok": return (true, "headphones_ready", "SIM:AirPods")
+            case "airpods_call": return (false, "blocked_mic_busy:SIM:AirPods", "SIM:AirPods")
+            case "mic_unknown": return (false, "blocked_mic_unknown:-1:SIM:UnknownMic", "SIM:UnknownMic")
+            case "speakers": return (false, "blocked_transport:bltn:MacBook Pro Speakers", "SIM:Speakers")
+            case "hdmi": return (false, "blocked_transport:hdmi:U27N3G6R4B", "SIM:HDMI")
+            case "virt": return (false, "blocked_transport:virt:LarkAudioDevice", "SIM:Lark")
+            default: return (false, "blocked_unknown_sim:\(sim)", sim)
+            }
+        }
+        let v = checkRoute()
+        return (v.allowed, v.reason, v.output.name)
+    }
+
+    private func pickVariantLocked(poolKey: String) -> CacheEntry? {
+        guard let list = manifestPools[poolKey], !list.isEmpty else { return nil }
+        if list.count == 1 {
+            lastVariantIdx[poolKey] = 0
+            return list[0]
+        }
+        let prev = lastVariantIdx[poolKey]
+        let candidates = list.indices.filter { $0 != prev }
+        let chosen = candidates.randomElement() ?? 0
+        lastVariantIdx[poolKey] = chosen
+        return list[chosen]
+    }
+
+    private func resolveExactClip(agent: String, event: String) -> CacheEntry? {
+        loadManifestIfNeeded(force: false)
+        lock.lock()
+        defer { lock.unlock() }
+        if let exact = pickVariantLocked(poolKey: "\(agent):\(event)") { return exact }
+        if event == "permission_request", let p = pickVariantLocked(poolKey: "\(agent):permission_prompt") { return p }
+        return nil
+    }
+
+    private func resolveClip(agent: String, event: String) -> CacheEntry? {
+        loadManifestIfNeeded(force: false)
+        lock.lock()
+        defer { lock.unlock() }
+        if let exact = pickVariantLocked(poolKey: "\(agent):\(event)") { return exact }
+        if event == "permission_request", let p = pickVariantLocked(poolKey: "\(agent):permission_prompt") { return p }
+        if event == "needs_input" {
+            if let ni = pickVariantLocked(poolKey: "\(agent):needs_input") { return ni }
+            if let pp = pickVariantLocked(poolKey: "\(agent):permission_prompt") { return pp }
+        }
+        if event == "error", let er = pickVariantLocked(poolKey: "\(agent):error") { return er }
+        if let fallback = pickVariantLocked(poolKey: "\(agent):notification") { return fallback }
+        return pickVariantLocked(poolKey: "\(agent):stop")
+    }
+
+    private func requestRuntimeTTS(_ item: QueuedEvent) -> RuntimeClip? {
+        guard useTTS, access(ttsSockPath, F_OK) == 0 else { return nil }
+        var req: [String: Any] = [
+            "op": "synthesize",
+            "agent": item.agent,
+            "event": item.event,
+        ]
+        if let p = item.project, !p.isEmpty { req["project"] = p }
+        if let t = item.tool, !t.isEmpty { req["tool"] = t }
+        if let tx = item.text, !tx.isEmpty { req["text"] = tx }
+
+        guard let body = try? JSONSerialization.data(withJSONObject: req),
+              let lineData = String(data: body, encoding: .utf8).map({ ($0 + "\n").data(using: .utf8)! }) else { return nil }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard configureSocketSafety(fd, timeoutSec: ttsTimeoutSec) else {
+            log(["action": "tts_sockopt_failed", "agent": item.agent, "ev": item.event])
+            return nil
+        }
+
+        // Single monotonic end-to-end deadline across connect + writeAll + readLine.
+        let deadline = monotonicNow() + ttsTimeoutSec
+        guard connectWithDeadline(fd: fd, path: ttsSockPath, deadline: deadline) else {
+            log(["action": "tts_connect_failed", "agent": item.agent, "ev": item.event, "sock": ttsSockPath])
+            return nil
+        }
+        guard writeAllWithDeadline(fd: fd, data: lineData, deadline: deadline) else {
+            log(["action": "tts_write_failed", "agent": item.agent, "ev": item.event])
+            return nil
+        }
+
+        let readRes = readLineWithDeadline(fd: fd, maxBytes: maxTTSRespBytes, deadline: deadline)
+        let line: String
+        switch readRes {
+        case .line(let l):
+            line = l
+        case .timeout:
+            log(["action": "tts_timeout_or_bad_response", "agent": item.agent, "ev": item.event, "reason": "timeout"])
+            return nil
+        case .tooLarge, .incomplete, .ioError:
+            log(["action": "tts_timeout_or_bad_response", "agent": item.agent, "ev": item.event, "reason": "frame_error"])
+            return nil
+        }
+
+        guard let respData = line.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] else {
+            log(["action": "tts_timeout_or_bad_response", "agent": item.agent, "ev": item.event, "reason": "bad_json"])
+            return nil
+        }
+        guard (json["status"] as? String) == "ok",
+              let wav = json["wav"] as? String,
+              let f0 = json["f0_med_hz"] as? Double else {
+            log(["action": "tts_error", "agent": item.agent, "ev": item.event, "error": "\(json["error"] ?? "unknown")"])
+            return nil
+        }
+        // Independent daemon-side hard F0 gate!
+        guard f0 >= minF0Hz, FileManager.default.fileExists(atPath: wav) else {
+            log(["action": "tts_rejected_gate", "agent": item.agent, "ev": item.event, "f0": f0, "wav": wav])
+            return nil
+        }
+        let voice = (json["voice"] as? String) ?? "runtime"
+        let cacheHit = (json["cache_hit"] as? Bool) ?? false
+        let synthMs = (json["synth_ms"] as? Double) ?? 0.0
+        return RuntimeClip(wav: wav, voice: voice, f0MedHz: f0, cacheHit: cacheHit, synthMs: synthMs)
+    }
+
+    private func pruneRecentKeysLocked(now: TimeInterval) {
+        if recentKeys.count < maxRecentKeys { return }
+        let cutoff = now - 60.0
+        recentKeys = recentKeys.filter { $0.value >= cutoff }
+        if recentKeys.count >= maxRecentKeys {
+            let overflow = recentKeys.count - maxRecentKeys + 1
+            let oldest = recentKeys.sorted { $0.value < $1.value }.prefix(overflow)
+            for (k, _) in oldest {
+                recentKeys.removeValue(forKey: k)
+            }
+        }
+    }
+
+    func handleRequest(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return "{\"status\":\"bad_json\"}\n"
+        }
+        let agent = ((json["agent"] as? String) ?? "claude").lowercased()
+        let event = ((json["event"] as? String) ?? "notification").lowercased()
+        let session = (json["session"] as? String) ?? "default"
+        let simRoute = (json["sim_route"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let simRoutePost = (json["sim_route_post"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let requestedDryRun = (json["dry_run"] as? Bool) ?? false
+        let project = json["project"] as? String
+        let tool = json["tool"] as? String
+        let text = json["text"] as? String
+
+        if event == "ping" {
+            loadManifestIfNeeded(force: false)
+            let v = checkRoute()
+            lock.lock()
+            let clipCount = manifestClipCount
+            let poolCount = manifestPools.count
+            lock.unlock()
+            let resp: [String: Any] = [
+                "status": "ok",
+                "output": v.output.name,
+                "transport": v.output.transport,
+                "allowed": v.allowed,
+                "reason": v.reason,
+                "mic_busy": v.input.micState.isBusy,
+                "mic_state": v.input.micState.label,
+                "clips": clipCount,
+                "pools": poolCount,
+                "tts_sock_present": useTTS && access(ttsSockPath, F_OK) == 0,
+                "allow_sim_route": allowSimRoute,
+            ]
+            let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
+            return out + "\n"
+        }
+
+        // H1: Reject simulated routes in production; even with --allow-sim-route, force dryRun = true!
+        let hasSimRoute = (simRoute != nil) || (simRoutePost != nil)
+        if hasSimRoute && !allowSimRoute {
+            logAsync(["action": "sim_route_rejected", "agent": agent, "ev": event, "session": session])
+            return "{\"status\":\"sim_route_disabled\"}\n"
+        }
+        let effectiveDryRun = requestedDryRun || hasSimRoute
+
+        // Monotonic clock for dedup & TTL; commit dedup ONLY after enqueue succeeds!
+        let now = monotonicNow()
+        let prio = eventPriority(event)
+        let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(tool ?? "")|\(text ?? "")"
+        let window = dedupWindow(for: event)
+
+        cond.lock()
+        if let last = recentKeys[dedupKey], now - last < window {
+            cond.unlock()
+            logAsync(["action": "dedup_dropped", "agent": agent, "ev": event, "session": session])
+            return "{\"status\":\"dedup_dropped\"}\n"
+        }
+
+        let item = QueuedEvent(
+            agent: agent,
+            event: event,
+            session: session,
+            dedupKey: dedupKey,
+            priority: prio,
+            project: project,
+            tool: tool,
+            text: text,
+            enqueuedAt: now,
+            simulatedRoute: simRoute,
+            simulatedRoutePost: simRoutePost,
+            dryRun: effectiveDryRun
+        )
+
+        if queue.count >= maxQueueSize {
+            if let victimIdx = queue.enumerated().min(by: {
+                if $0.element.priority != $1.element.priority { return $0.element.priority < $1.element.priority }
+                return $0.element.enqueuedAt < $1.element.enqueuedAt
+            })?.offset {
+                let victim = queue[victimIdx]
+                if item.priority >= victim.priority {
+                    queue.remove(at: victimIdx)
+                    // Roll back evicted item's dedup entry so a retry isn't silently swallowed.
+                    if recentKeys[victim.dedupKey] == victim.enqueuedAt {
+                        recentKeys.removeValue(forKey: victim.dedupKey)
+                    }
+                    logAsync([
+                        "action": "overflow_dropped",
+                        "agent": victim.agent,
+                        "ev": victim.event,
+                        "session": victim.session,
+                        "prio": victim.priority,
+                    ])
+                    queue.append(item)
+                } else {
+                    cond.unlock()
+                    logAsync([
+                        "action": "overflow_dropped",
+                        "agent": item.agent,
+                        "ev": item.event,
+                        "session": item.session,
+                        "prio": item.priority,
+                    ])
+                    return "{\"status\":\"overflow_dropped\"}\n"
+                }
+            }
+        } else {
+            queue.append(item)
+        }
+
+        pruneRecentKeysLocked(now: now)
+        recentKeys[dedupKey] = now
+        cond.signal()
+        cond.unlock()
+        return "{\"status\":\"enqueued\"}\n"
+    }
+
+    private func isRunning() -> Bool {
+        cond.lock()
+        let r = running
+        cond.unlock()
+        return r
+    }
+
+    private func popHighestPriority() -> QueuedEvent? {
+        cond.lock()
+        while queue.isEmpty && running {
+            cond.wait(until: Date().addingTimeInterval(0.5))
+        }
+        if !running && queue.isEmpty {
+            cond.unlock()
+            return nil
+        }
+        guard let bestIdx = queue.enumerated().max(by: {
+            if $0.element.priority != $1.element.priority { return $0.element.priority < $1.element.priority }
+            return $0.element.enqueuedAt > $1.element.enqueuedAt
+        })?.offset else {
+            cond.unlock()
+            return nil
+        }
+        let item = queue.remove(at: bestIdx)
+        cond.unlock()
+        return item
+    }
+
+    /// Play WAV entirely from RAM via AVAudioPlayer (eliminates USB SSD I/O stutter under heavy load)
+    /// while continuously checking CoreAudio route and enforcing a strict playback deadline.
+    private func playClipInMemory(
+        wavPath: String,
+        item: QueuedEvent,
+        voiceName: String,
+        f0Med: Double,
+        postDev: String,
+        source: String,
+        cacheHit: Bool,
+        synthMs: Double
+    ) {
+        let audioData: Data
+        do {
+            audioData = try Data(contentsOf: URL(fileURLWithPath: wavPath))
+        } catch {
+            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "read_failed", "error": "\(error)"])
+            return
+        }
+
+        let player: AVAudioPlayer
+        do {
+            player = try AVAudioPlayer(data: audioData)
+        } catch {
+            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "decode_failed", "error": "\(error)"])
+            return
+        }
+
+        guard player.prepareToPlay(), player.play() else {
+            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "start_failed"])
+            return
+        }
+
+        let maxPlaySec = max(player.duration + 5.0, 20.0)
+        let deadline = monotonicNow() + maxPlaySec
+        var nextRouteCheck = monotonicNow() + 0.05
+
+        while player.isPlaying {
+            if !isRunning() {
+                player.stop()
+                log(["action": "play_interrupted_shutdown", "agent": item.agent, "ev": item.event, "session": item.session])
+                return
+            }
+            let now = monotonicNow()
+            if now >= deadline {
+                player.stop()
+                log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "playback_timeout"])
+                return
+            }
+            if now >= nextRouteCheck {
+                let v = checkRoute()
+                if !v.allowed {
+                    player.stop()
+                    log([
+                        "action": "play_interrupted_route",
+                        "agent": item.agent,
+                        "ev": item.event,
+                        "session": item.session,
+                        "reason": v.reason,
+                        "dev": v.output.name,
+                    ])
+                    return
+                }
+                nextRouteCheck = now + 0.06
+            }
+            usleep(25_000)
+        }
+
+        log([
+            "action": "played",
+            "agent": item.agent,
+            "ev": item.event,
+            "session": item.session,
+            "prio": item.priority,
+            "voice": voiceName,
+            "f0": f0Med,
+            "dev": postDev,
+            "source": source,
+            "cache_hit": cacheHit,
+            "synth_ms": synthMs,
+            "duration_s": round(player.duration * 100) / 100,
+        ])
+    }
+
+    private func workerLoop() {
+        while let item = popHighestPriority() {
+            let age = monotonicNow() - item.enqueuedAt
+            if age > ttlSec {
+                log(["action": "ttl_dropped", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(age * 100) / 100])
+                continue
+            }
+
+            // First pre-synth route check (save GPU work if unplugged / mic busy / mic unknown)
+            let (preOk, preReason, preDev) = evaluateRoute(simulated: item.simulatedRoute)
+            if !preOk {
+                log(["action": "blocked_preplay", "agent": item.agent, "ev": item.event, "session": item.session, "reason": preReason, "dev": preDev])
+                continue
+            }
+
+            // Two-tier routing: static exact pool -> 0 GPU; dynamic context or uncached -> runtime tts.sock -> fallback cache
+            var wavPath: String?
+            var voiceName = ""
+            var f0Med = 0.0
+            var source = "cache"
+            var cacheHit = true
+            var synthMs = 0.0
+
+            let hasDynamicContext = !(item.project ?? "").isEmpty || !(item.tool ?? "").isEmpty || !(item.text ?? "").isEmpty
+            if !hasDynamicContext, let exactClip = resolveExactClip(agent: item.agent, event: item.event), exactClip.f0_med_hz >= minF0Hz {
+                wavPath = exactClip.wav
+                voiceName = exactClip.voice
+                f0Med = exactClip.f0_med_hz
+                source = "cache_pool"
+                cacheHit = true
+            } else if let rtClip = requestRuntimeTTS(item) {
+                wavPath = rtClip.wav
+                voiceName = rtClip.voice
+                f0Med = rtClip.f0MedHz
+                source = "runtime"
+                cacheHit = rtClip.cacheHit
+                synthMs = rtClip.synthMs
+            } else if let clip = resolveClip(agent: item.agent, event: item.event), clip.f0_med_hz >= minF0Hz {
+                wavPath = clip.wav
+                voiceName = clip.voice
+                f0Med = clip.f0_med_hz
+                source = "cache"
+            }
+
+            guard let finalWav = wavPath, f0Med >= minF0Hz else {
+                log(["action": "no_safe_clip", "agent": item.agent, "ev": item.event, "session": item.session])
+                continue
+            }
+
+            // Re-check TTL after synthesis/fallback before playing stale notifications.
+            let postAge = monotonicNow() - item.enqueuedAt
+            if postAge > ttlSec {
+                log(["action": "ttl_dropped_post_synth", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(postAge * 100) / 100])
+                continue
+            }
+
+            // Second post-synthesis route check (anti-race when runtime TTS takes seconds!)
+            let postSim = item.simulatedRoutePost ?? item.simulatedRoute
+            let (postOk, postReason, postDev) = evaluateRoute(simulated: postSim)
+            if !postOk {
+                log([
+                    "action": "blocked_post_synth",
+                    "agent": item.agent,
+                    "ev": item.event,
+                    "session": item.session,
+                    "reason": postReason,
+                    "dev": postDev,
+                    "source": source,
+                ])
+                continue
+            }
+
+            // Defense-in-depth for H1: simulated routes can NEVER invoke real audio playback.
+            if item.dryRun || item.simulatedRoute != nil || item.simulatedRoutePost != nil {
+                log([
+                    "action": "dry_run_play",
+                    "agent": item.agent,
+                    "ev": item.event,
+                    "session": item.session,
+                    "prio": item.priority,
+                    "voice": voiceName,
+                    "f0": f0Med,
+                    "wav": finalWav,
+                    "dev": postDev,
+                    "source": source,
+                    "cache_hit": cacheHit,
+                    "synth_ms": synthMs,
+                ])
+                continue
+            }
+
+            playClipInMemory(
+                wavPath: finalWav,
+                item: item,
+                voiceName: voiceName,
+                f0Med: f0Med,
+                postDev: postDev,
+                source: source,
+                cacheHit: cacheHit,
+                synthMs: synthMs
+            )
+        }
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGPIPE, SIG_IGN)
+        let sigQueue = DispatchQueue(label: "voice-notifyd.signals")
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: sigQueue)
+            src.setEventHandler { [weak self] in
+                self?.shutdown()
+            }
+            src.resume()
+            sigSources.append(src)
+        }
+    }
+
+    private func cleanupSocketAndLock() {
+        if serverFD >= 0 {
+            close(serverFD)
+            serverFD = -1
+        }
+        if let dev = boundSockDev, let ino = boundSockIno {
+            try? safeUnlinkSocketIfMatch(path: sockPath, expectedDev: dev, expectedIno: ino)
+            boundSockDev = nil
+            boundSockIno = nil
+        }
+        if lockFD >= 0 {
+            _ = flock(lockFD, LOCK_UN)
+            close(lockFD)
+            lockFD = -1
+        }
+    }
+
+    func shutdown() {
+        cond.lock()
+        let wasRunning = running
+        running = false
+        cond.broadcast()
+        cond.unlock()
+        guard wasRunning else { return }
+        cleanupSocketAndLock()
+        log(["event": "daemon_stopped", "pid": getpid()])
+    }
+
+    private func acquireInstanceLock() throws {
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to open lock file: \(lockPath)"])
+        }
+        _ = fchmod(fd, 0o600)
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            close(fd)
+            throw NSError(
+                domain: "voice-notifyd",
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: "Another voice-notifyd instance holds lock: \(lockPath)"]
+            )
+        }
+        lockFD = fd
+    }
+
+    func start() throws {
+        installSignalHandlers()
+        try ensureVolumeMounted(for: baseDir)
+        try FileManager.default.createDirectory(atPath: baseDir, withIntermediateDirectories: true)
+        try acquireInstanceLock()
+        defer { cleanupSocketAndLock() }
+
+        loadManifestIfNeeded(force: true)
+        _ = checkRoute() // Warm up CoreAudio handle before accepting connections
+        try safeUnlinkSocketIfMatch(path: sockPath, expectedDev: nil, expectedIno: nil)
+
+        serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard serverFD >= 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = sockPath.utf8CString
+        guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else {
+            throw NSError(domain: "voice-notifyd", code: 1, userInfo: [NSLocalizedDescriptionKey: "socket path too long"])
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: bytes.count) { dst in
+                for i in 0..<bytes.count { dst[i] = bytes[i] }
+            }
+        }
+        let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let rcBind = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(serverFD, $0, len) }
+        }
+        guard rcBind == 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "bind() failed"])
+        }
+        chmod(sockPath, 0o600)
+        var st = stat()
+        if lstat(sockPath, &st) == 0 {
+            boundSockDev = st.st_dev
+            boundSockIno = st.st_ino
+        }
+
+        guard listen(serverFD, 32) == 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "listen() failed"])
+        }
+
+        let worker = Thread { [weak self] in self?.workerLoop() }
+        worker.qualityOfService = .userInteractive
+        worker.start()
+
+        log([
+            "event": "daemon_started",
+            "sock": sockPath,
+            "tts_sock": ttsSockPath,
+            "use_tts": useTTS,
+            "allow_sim_route": allowSimRoute,
+            "pid": getpid(),
+        ])
+
+        let connQueue = DispatchQueue(label: "voice-notifyd.conn", qos: .userInitiated, attributes: .concurrent)
+        var consecutiveResourceErrors = 0
+
+        while isRunning() {
+            let cli = accept(serverFD, nil, nil)
+            if cli < 0 {
+                let err = errno
+                if !isRunning() { break }
+                if err == EINTR || err == ECONNABORTED || err == EAGAIN || err == EWOULDBLOCK {
+                    consecutiveResourceErrors = 0
+                    continue
+                }
+                if err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM {
+                    consecutiveResourceErrors += 1
+                    log(["event": "accept_transient_error", "errno": err, "count": consecutiveResourceErrors])
+                    if consecutiveResourceErrors >= 10 {
+                        throw NSError(domain: "voice-notifyd", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "Persistent accept() resource error: \(err)"])
+                    }
+                    usleep(50_000)
+                    continue
+                }
+                log(["event": "accept_fatal_error", "errno": err])
+                throw NSError(domain: "voice-notifyd", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "Fatal accept() error: \(err)"])
+            }
+            consecutiveResourceErrors = 0
+
+            guard configureSocketSafety(cli, timeoutSec: 0.5) else {
+                close(cli)
+                continue
+            }
+
+            if connSem.wait(timeout: .now()) != .success {
+                let busy = "{\"status\":\"busy\"}\n".data(using: .utf8)!
+                _ = writeAllWithDeadline(fd: cli, data: busy, deadline: monotonicNow() + 0.05)
+                close(cli)
+                continue
+            }
+
+            connQueue.async { [weak self] in
+                defer {
+                    close(cli)
+                    self?.connSem.signal()
+                }
+                guard let self = self else { return }
+                let deadline = monotonicNow() + 0.5
+                let resp: String
+                switch readLineWithDeadline(fd: cli, maxBytes: maxReqBytes, deadline: deadline) {
+                case .line(let raw):
+                    resp = self.handleRequest(raw)
+                case .tooLarge:
+                    resp = "{\"status\":\"frame_too_large\"}\n"
+                case .incomplete:
+                    resp = "{\"status\":\"incomplete_frame\"}\n"
+                case .timeout:
+                    resp = "{\"status\":\"timeout\"}\n"
+                case .ioError:
+                    resp = "{\"status\":\"bad_frame\"}\n"
+                }
+                if let respData = resp.data(using: .utf8) {
+                    _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - CLI Entry
+
+signal(SIGPIPE, SIG_IGN)
+let args = CommandLine.arguments
+if args.contains("--check-route") {
+    let v = checkRoute()
+    let obj: [String: Any] = [
+        "allowed": v.allowed,
+        "reason": v.reason,
+        "output": [
+            "name": v.output.name,
+            "uid": v.output.uid,
+            "transport": v.output.transport,
+            "data_source": v.output.dataSource,
+            "data_source_fourcc": v.output.dataSourceFourCC,
+        ],
+        "input": [
+            "name": v.input.name,
+            "uid": v.input.uid,
+            "transport": v.input.transport,
+            "in_running": v.input.micState.isBusy,
+            "mic_state": v.input.micState.label,
+        ],
+    ]
+    let d = try! JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+    print(String(data: d, encoding: .utf8)!)
+    exit(0)
+}
+
+var baseDir = defaultBaseDir
+var ttsSockOverride: String? = nil
+var ttsTimeoutSec: TimeInterval = 45.0
+var useTTS = true
+var allowSimRoute = false
+
+var idx = 1
+while idx < args.count {
+    switch args[idx] {
+    case "--base-dir": if idx + 1 < args.count { baseDir = args[idx + 1]; idx += 1 }
+    case "--tts-sock": if idx + 1 < args.count { ttsSockOverride = args[idx + 1]; idx += 1 }
+    case "--tts-timeout": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { ttsTimeoutSec = v; idx += 1 }
+    case "--no-tts": useTTS = false
+    case "--allow-sim-route": allowSimRoute = true
+    default: break
+    }
+    idx += 1
+}
+
+let daemon = VoiceNotifyDaemon(
+    baseDir: baseDir,
+    ttsSockPath: ttsSockOverride,
+    ttsTimeoutSec: ttsTimeoutSec,
+    useTTS: useTTS,
+    allowSimRoute: allowSimRoute
+)
+do {
+    try daemon.start()
+} catch {
+    fputs("voice-notifyd error: \(error)\n", stderr)
+    exit(1)
+}

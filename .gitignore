@@ -1,0 +1,7 @@
+build/
+__pycache__/
+*.pyc
+.DS_Store
+local.mk
+.env.local
+PROJECT_MEMORY.md

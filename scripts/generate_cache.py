@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Pre-generate harness-specific polite Japanese notification clip pool (5-6 variants per scenario).
+
+Native Japanese only (zero jieba/pypinyin). Automatically prefers Irodori-TTS-v5-Small-MF when present.
+Writes each batch into an immutable generation directory (cache/generations/<gen_id>/) and swaps
+manifest.json atomically only after every clip passes F0 >= 200 Hz, peak >= 0.08, and duration gates.
+Voice profiles and user-supplied licensed reference WAVs are loaded from <base_dir>/voices.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Callable
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+from tts_worker import (
+    MIN_F0_HZ,
+    MIN_PEAK,
+    PHRASE_VARIANTS,
+    default_base_dir,
+    default_codec_path,
+    ensure_volume_mounted,
+    load_voice_config,
+    measure_f0_and_normalize,
+    resolve_model_path,
+)
+
+KEEP_GENERATIONS = 2
+
+
+def prune_old_generations(cache_dir: Path, keep_names: set[str], max_keep: int = KEEP_GENERATIONS) -> None:
+    gens_dir = cache_dir / "generations"
+    if not gens_dir.is_dir():
+        return
+    dirs = sorted(
+        (d for d in gens_dir.iterdir() if d.is_dir() and not d.is_symlink()),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    retained = 0
+    for d in dirs:
+        if d.name in keep_names:
+            retained += 1
+            continue
+        if retained < max_keep:
+            retained += 1
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def publish_generation(
+    cache_dir: Path,
+    build_fn: Callable[[Path], dict[str, dict]],
+    *,
+    gen_id: str | None = None,
+    keep_generations: int = KEEP_GENERATIONS,
+) -> Path:
+    """Build a complete immutable generation under cache/generations/<gen_id>/ and atomically swap manifest.json.
+
+    If build_fn raises partway through, the failed staging directory is removed and the live
+    manifest.json + previous generation remain completely untouched.
+    """
+    ensure_volume_mounted(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    gens_root = cache_dir / "generations"
+    gens_root.mkdir(parents=True, exist_ok=True)
+
+    gid = gen_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    gen_dir = gens_root / gid
+    gen_dir.mkdir(parents=True, exist_ok=False)
+
+    try:
+        manifest = build_fn(gen_dir)
+        if not manifest:
+            raise RuntimeError("Generated manifest is empty")
+        manifest_path = cache_dir / "manifest.json"
+        tmp_manifest = manifest_path.with_suffix(".tmp")
+        tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
+
+    prune_old_generations(cache_dir, keep_names={gid}, max_keep=keep_generations)
+    return cache_dir / "manifest.json"
+
+
+def main() -> None:
+    import librosa
+    import numpy as np
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    def _sf_load(path, *args, **kwargs):
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        return torch.from_numpy(data.T.copy()), sr
+
+    torchaudio.load = _sf_load
+
+    from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
+
+    p = argparse.ArgumentParser(description="Pre-generate multi-variant Japanese clips for voice-notifyd")
+    p.add_argument("--base-dir", type=Path, default=None)
+    p.add_argument("--cache-dir", type=Path, default=None)
+    p.add_argument("--voices-config", type=Path, default=None)
+    p.add_argument("--model", default="auto")
+    p.add_argument("--codec", default=None)
+    p.add_argument("--voice", default=None, help="Optional voice profile override defined in voices.json")
+    p.add_argument("--seed", type=int, default=101)
+    args = p.parse_args()
+
+    base_dir = args.base_dir or default_base_dir()
+    cache_dir = args.cache_dir or (base_dir / "cache")
+    ensure_volume_mounted(cache_dir)
+
+    voice_cfg = load_voice_config(base_dir, explicit_path=args.voices_config)
+    for (agent, _event) in PHRASE_VARIANTS:
+        prof = voice_cfg.resolve_voice(agent, requested=args.voice)
+        if prof is None:
+            raise ValueError(f"Unknown voice profile: {args.voice!r}")
+        if not prof.ref_wav or not os.path.isfile(prof.ref_wav):
+            raise FileNotFoundError(
+                f"Reference WAV missing for voice '{prof.name}': {prof.ref_wav!r}. "
+                f"Create {base_dir / 'voices.json'} from config/voices.example.json with your own licensed reference audio."
+            )
+
+    ckpt = resolve_model_path(args.model, base_dir=base_dir)
+    codec = args.codec or default_codec_path(base_dir)
+    model_label = Path(ckpt).parent.name + "/" + Path(ckpt).name
+
+    t0 = time.perf_counter()
+    print(f"[cache] Loading {model_label} on MPS (fp32)...", flush=True)
+    rt = InferenceRuntime.from_key(
+        RuntimeKey(
+            checkpoint=ckpt,
+            codec_repo=codec,
+            model_device="mps",
+            codec_device="mps",
+            model_precision="fp32",
+            codec_precision="fp32",
+        )
+    )
+    print(f"[cache] Loaded in {time.perf_counter() - t0:.2f}s (is_meanflow={rt.is_meanflow})", flush=True)
+
+    total_target = sum(len(vs) for vs in PHRASE_VARIANTS.values())
+
+    def _build_all(gen_dir: Path) -> dict[str, dict]:
+        manifest: dict[str, dict] = {}
+        done = 0
+        for (agent, event), phrases in PHRASE_VARIANTS.items():
+            prof = voice_cfg.resolve_voice(agent, requested=args.voice)
+            assert prof is not None
+            base_seed = prof.seed if prof.seed is not None else args.seed
+
+            for v_idx, raw_text in enumerate(phrases):
+                out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
+                tmp_wav = out_wav.with_suffix(".tmp.wav")
+                passed = False
+
+                for attempt in range(4):
+                    seed = base_seed + v_idx * 7 + attempt
+                    res = rt.synthesize(
+                        SamplingRequest(
+                            text=raw_text,
+                            ref_wav=prof.ref_wav,
+                            style_caption=prof.style,
+                            duration_scale=prof.duration_scale,
+                            seed=seed,
+                        )
+                    )
+                    arr = res.audio.detach().cpu().float().numpy()
+                    if arr.ndim == 2:
+                        arr = arr.T
+                    f0_med, safe_arr, peak = measure_f0_and_normalize(arr, res.sample_rate, librosa, np)
+                    dur = safe_arr.shape[0] / res.sample_rate
+                    if peak >= MIN_PEAK and f0_med >= MIN_F0_HZ and 0.4 <= dur <= 12.0:
+                        sf.write(str(tmp_wav), safe_arr, res.sample_rate)
+                        os.replace(tmp_wav, out_wav)
+                        manifest[f"{agent}:{event}#{v_idx}"] = {
+                            "agent": agent,
+                            "event": event,
+                            "variant": v_idx,
+                            "voice": prof.name,
+                            "lang": "ja",
+                            "model": model_label,
+                            "text": raw_text,
+                            "seed": seed,
+                            "duration_scale": prof.duration_scale,
+                            "wav": str(out_wav),
+                            "duration_s": round(dur, 2),
+                            "sample_rate": res.sample_rate,
+                            "f0_med_hz": round(f0_med, 1),
+                            "peak": round(peak, 3),
+                        }
+                        done += 1
+                        print(
+                            f"[OK {done:3d}/{total_target}] {agent}:{event}#{v_idx} ({prof.name}) | {dur:.2f}s | F0={f0_med:.1f}Hz | peak={peak:.3f} | {raw_text}",
+                            flush=True,
+                        )
+                        passed = True
+                        break
+                    print(
+                        f"[RETRY] {agent}:{event}#{v_idx} seed={seed} rejected (F0={f0_med:.1f}Hz, dur={dur:.2f}s, peak={peak:.3f})",
+                        flush=True,
+                    )
+                if not passed:
+                    raise RuntimeError(f"Failed QA gate for {agent}:{event}#{v_idx} after 4 attempts!")
+        return manifest
+
+    manifest_path = publish_generation(cache_dir, _build_all)
+    print(f"[cache] ALL {total_target} JAPANESE CLIPS GENERATED & VERIFIED -> {manifest_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
