@@ -2,7 +2,7 @@
 
 > Local, privacy-oriented Japanese voice notification daemon for AI coding agents on macOS (Apple Silicon): native Swift CoreAudio headphone gate + in-memory `AVAudioPlayer` playback + optional runtime Irodori-TTS v5 synthesis.
 
-**[简体中文简介](#简体中文简介)** · **[Architecture](#architecture)** · **[Privacy & Audio Gates](#privacy--audio-gates)** · **[Quick Start](#quick-start)** · **[Agent Hook Setup](#agent-hook-setup)** · **[Agent Blueprint Prompts](#agent-blueprint-prompts)** · **[Local Data & Privacy](#local-data--privacy)** · **[Legal & Audio Notice](#legal--audio-notice)**
+**[简体中文简介](#简体中文简介)** · **[Architecture](#architecture)** · **[Privacy & Audio Gates](#privacy--audio-gates)** · **[Quick Start](#quick-start)** · **[Voice Quality Research & Replication Guide](#voice-quality-research--replication-guide)** · **[Agent Hook Setup](#agent-hook-setup)** · **[Agent Blueprint Prompts](#agent-blueprint-prompts)** · **[Local Data & Privacy](#local-data--privacy)** · **[Legal & Audio Notice](#legal--audio-notice)**
 
 ---
 
@@ -118,6 +118,49 @@ make cache          # Generates 160 harness-specific Japanese variants atomicall
 make install-agent  # Installs binaries to ~/.local/bin, renders LaunchAgents, and pings both sockets
 make status         # Verifies LaunchAgents, 0600 sockets, and live CoreAudio route gate
 ```
+
+> Want the highest clip quality without tying up your Mac GPU (or installing PyTorch locally)? Generate the 160-clip pool offline on a Colab T4 and drop the immutable generation directory into `<base_dir>/cache/` — see [Voice Quality Research & Replication Guide](#voice-quality-research--replication-guide) below.
+
+---
+
+## Voice Quality Research & Replication Guide
+
+Before locking in the current setup, we ran two systematic evaluations — one on local realtime TTS ([docs/research/realtime-tts.md](./docs/research/realtime-tts.md), Chinese) and one on Google Colab comparing 9 voice-cloning & generation paths across 3 single-blind listening rounds ([docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md), Chinese).
+
+### Key Findings (Colab Evaluation Summary)
+
+| Path tested (Colab T4, same source voice & 24-sentence benchmark) | Blind listening takeaway | Notes |
+|---|---|---|
+| **Non-distilled `Irodori-TTS-v5-Small` (RF 24-step) + 3 calm ref clips (~49 s)** | **Winner** (won Round 2 & Round 3: **4.46 / 5**, cleanliness **4.63 / 5**) | Best naturalness and cleanliness for short coding notifications; zero training required. |
+| Distilled `Irodori-TTS-v5-Small-MF` (MeanFlow 4-step, single or concatenated ref) | Cleanliness dropped to **3.50 / 5** | Primary source of hollowness and high-frequency friction artifacts; keep for low-latency runtime fallback only. |
+| RF 24-step + LoRA (29 s probe & 10 min curated single-register corpus, step 100) | Lost in blind tests (**4.04 / 5**, 0/8 best-in-group) | Fine-tuning on acted/expressive lines shifts `duration_predictor` and cadence, hurting neutral notification prosody despite lower embedding variance. |
+| RF 24-step + long concatenated ref (112.3 s) | Lost in blind tests (**3.88 / 5**) | Lowest automatic CER (1.46%) yet worse perceived naturalness (3.63/5) due to dramatic phrasing leaking in. |
+| RF 24-step + Speaker Inversion | Rejected (**4.04 / 5** in R1) | Embeddings trained on RF cannot transfer cleanly to MF (median F0 dropped 335 → 288.5 Hz, CER rose to 3.64%). |
+| GPT-SoVITS (`v2ProPlus` zero-shot & `v4` LoRA) | Rejected (**3.08 / 5** & **1.88 / 5**) | Weaker katakana stability and naturalness; adds `pyopenjtalk` build & Apple Silicon MPS friction. |
+
+**Production batch result (160 clips on Colab standard T4, `1.32 CU/hr`)**:
+
+- **Time & cost**: ~8.3 min synthesis + ~3.1 min `kotoba-whisper-v2.0` ASR audit & targeted 3-candidate rerolls (~11.4 min GPU total, **0.33 CU** end-to-end, zero local Mac GPU usage).
+- **Quality gates**: **160 / 160 (100%)** passed acoustic gates on the first pass (vs ~78.8% on the previous local MF pool), median F0 347.0 Hz, final pool average CER **1.97%** after auto-rerolling 5 mispronounced clips.
+
+### Recommended Path to Replicate (Avoid Common Pitfalls)
+
+If you want to build your own voice pool with minimal trial and error:
+
+1. **Curate 2–4 calm reference clips (20–50 s total), not a huge acted dataset**: Pick clean, low-noise, non-clipping (`peak < 0.99`) neutral speech in a consistent pitch register with no BGM, reverb, sighs, or theatrical delivery. Concatenate them into a single 48 kHz mono WAV (with ~0.2–0.3 s silence between clips) so Colab generation, local `make cache`, and `--reroll` share the exact same `ref_wav` input.
+2. **Generate offline on a Colab standard T4**: Don't wait for L4/A100/H100 (frequently `503` in practice); `Irodori-TTS-v5-Small` peaks at ~4.2 GB VRAM and finishes all 160 clips on a standard T4 in ~10 minutes. Clone this repo in Colab to reuse `PHRASE_VARIANTS`, `measure_f0_and_normalize`, `MIN_F0_HZ`, `MIN_PEAK`, and `cache_key` from `scripts/tts_worker.py` directly.
+3. **Use the proven inference & QA settings**: Load non-distilled `Aratako/Irodori-TTS-v5-Small` + `Aratako/Semantic-DACVAE-Japanese-32dim` on CUDA (`bf16`, or `fp16` if unsupported), RF 24 steps (`t_schedule_mode="nonuniform"`), `duration_scale=1.10`, deterministic seed `101 + variant * 7`. Enforce `F0 >= 200 Hz`, `peak >= 0.08`, and `0.4–12.0 s` duration, then run `kotoba-tech/kotoba-whisper-v2.0` across the whole pool and auto-reroll entries with high CER (> ~14%). Spot-listen to any remaining flags — Whisper occasionally mis-transcribes homophones or katakana acronyms (e.g., `オーエムピー` → `OM`) even when the audio is fine.
+4. **Transfer cleanly & publish atomically**: If downloading archives over proxied CLI tools, split into ~25 MB chunks to avoid ~50 MB proxy drops. Place the WAVs in `<base_dir>/cache/generations/<gen_id>/`, rewrite each `wav` field in `manifest.json` to its local absolute path (preserving `agent`, `event`, `voice`, `text`, `wav`, `duration_s`, `f0_med_hz`, plus `seed`/`fingerprint`/`model` for incremental reuse), back up your previous manifest as `manifest.<tag>.bak.json`, and atomically `mv` the new `manifest.json` into place. `voice-notifyd` hot-reloads on `mtime` with zero restart.
+5. **Run static-only on your Mac by default**: Set `RUNTIME_TTS := 0` in `local.mk` and run `make install-agent` (zero resident GPU/RAM overhead). If a few phrases later sound slightly off, fix just those entries via `scripts/generate_cache.py --reroll <agent:event#variant> --seed-offset 37` instead of regenerating the whole pool.
+
+### Pitfalls You Can Skip
+
+- **Don't use MeanFlow 4-step (`-MF`) for static pools**: Fast, but causes the hollow/raspy artifacts that motivated the switch to 24-step RF.
+- **Don't try to fine-tune `-MF` weights**: Upstream `irodori_tts` explicitly blocks LoRA and Speaker Inversion initialization from distilled MeanFlow checkpoints.
+- **Don't assume LoRA or 100 s+ references beat clean zero-shot**: Expressive lines leak theatrical pacing into short notifications; blind listening beat both 10-minute RF LoRA and 112 s references.
+- **Don't trust WavLM-SV or CER alone**: Use metrics only to filter broken takes; always decide final winners with loudness-normalized (`-18 dBFS`), shuffled blind listening.
+
+For full tables, hyperparameters, and methodology, see [docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md) and [docs/research/realtime-tts.md](./docs/research/realtime-tts.md) (both in Chinese).
 
 ---
 
@@ -404,3 +447,4 @@ Always redact session IDs, device names, and custom text before attaching logs t
 - **隐私门禁防外放**：进程内 CoreAudio 路由检测，仅在蓝牙耳机、有线耳机或具名非扬声器 USB 音频连接且默认输入麦克风明确空闲（`idle`，读取失败或未知一律闭锁）时播报；合成前、合成后及播放期间约每 60 ms 持续复核，摘耳机或开麦即停播。
 - **高负载防卡顿**：守护进程以 `ProcessType=Interactive` 运行，使用 `AVAudioPlayer(data:)` 将 WAV 整段预加载进内存后播放；固定场景直接走 `manifest.json` 多变体池零 GPU 轮播，带动态参数或缓存未命中时才走 `tts.sock` 实时合成并在空闲后自动卸载模型。
 - **合规解耦与 Agent 复刻**：仓库不含任何第三方音频或模型权重，音色与参考音频通过外部 `<base_dir>/voices.json` 配置（示例见 [config/voices.example.json](./config/voices.example.json)），本机路径通过忽略的 `local.mk` 或环境变量覆盖；上方 [Agent Blueprint Prompts](#agent-blueprint-prompts) 提供了可直接交给 Claude Code / Codex / Antigravity 用于从零复刻、跨平台/换 TTS 引擎移植或扩展新 harness 的提示词。
+- **音色路线研究与 Colab 离线复刻**：实测表明 4 步 MeanFlow 蒸馏是发空与摩擦声的主因，非蒸馏 `Irodori-TTS-v5-Small`（RF 24 步）配合 2–4 段平稳干声零样本在三轮盲听中胜过 RF LoRA、Speaker Inversion、112 秒长参考与 GPT-SoVITS；用 Colab 标准 T4 离线生成全套 160 条静态池（含 Whisper ASR 自动筛查重抽）约需 11 分钟 / 0.33 CU，本地设为 `RUNTIME_TTS := 0` 即可零 GPU 占用运行。完整实验数据、复刻步骤与避坑清单见 [docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md) 与 [docs/research/realtime-tts.md](./docs/research/realtime-tts.md)。

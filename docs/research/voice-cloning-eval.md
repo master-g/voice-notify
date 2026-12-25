@@ -116,9 +116,56 @@
 - **ASR 自动筛查与定向重抽**：首次合成全池平均 CER 为 2.52%，检出 9 条 CER 大于 14% 的条目。自动三候选重抽当场修复 5 条（含 `pi:stop#1`、`pi:stop#4`、`pi:needs_input#2`、`omp:stop#4`、`omp:notification#5`），全池最终平均 CER 降至 **1.97%**。余下 4 条中，`pi:permission_prompt#4` 为同音汉字识别差异（`操作` 与 `捜査`），`omp:stop#0`、`#1`、`#5` 为 Whisper 将 `オーエムピーの` 识别为 `OMの`。
 - **原子发布与回退**：新池写入独立不可变目录 `cache/generations/20261225-rf24-concat49s/` 并原子替换 `manifest.json`，`voice-notifyd` 按 `mtime` 自动热重载，无需重启后台服务。旧 MeanFlow 池与 `manifest.mf-20261224.bak.json` 完整保留，单条拷贝命令即可回退。
 
-## 可沿用的工程经验
+## 复刻指南：如何少走弯路地制作自己的高质量静态池
 
-- 优先选择非蒸馏 24 步 RF 基座做离线静态池，MeanFlow 4 步蒸馏版只适合极度追求低延迟的场景。
-- 参考音频选材重于堆时长。几段声区一致、无戏腔的平静参考比十分钟带情绪起伏的演戏台词更适合播报。
-- 说话人嵌入余弦相似度与 ASR CER 无法替代盲听。本轮中 `B1_rf_ref120s` 客观 CER 最低、`C10_rf_lora_best` 嵌入方差最小，但在盲听中均不敌 `B0_rf_concat49s`。
-- 通过 `colab` CLI 传输数百 MB 产物时，需先排除训练器优化器状态（`trainer_state.pt`）并切分 25 MB 分片，避免代理在约 50 MB 处截断连接。
+如果你希望用自己录制的或已获明确授权的日语人声复刻这套播报池，可以跳过本调研中已经证伪的分支，直接按下面的路线执行。
+
+### 1. 直接选用的默认路线
+
+- **静态池模型**：非蒸馏 `Aratako/Irodori-TTS-v5-Small`（RF 24 步，`t_schedule_mode="nonuniform"`）+ `Aratako/Semantic-DACVAE-Japanese-32dim`。不要为了省时间用 4 步 MeanFlow 蒸馏版（`Irodori-TTS-v5-Small-MF`）生成静态池。
+- **克隆方式**：纯零样本参考音频条件化，不训 LoRA，不做 Speaker Inversion。
+- **生成地点**：在 Google Colab 标准 T4 上离线批量生成全部 160 条并拉回本机；如果你更愿意全离线在 Apple Silicon 本机生成，也可以在 `local.mk` 中把 `TTS_MODEL` 指向本地的 `Irodori-TTS-v5-Small/model.safetensors` 后执行 `make cache`（MPS `fp32` 可跑，只是速度明显慢于 T4 且长时间占用本地内存与 GPU）。
+- **日常运行模式**：在 `local.mk` 中设置 `RUNTIME_TTS := 0` 并执行 `make install-agent`（或 `make disable-tts`），日常播报完全走内存中的 `manifest.json` 静态池，零 GPU 占用、零冷启动。只有在确实需要动态拼读项目名/工具名时，才额外为 `WORKER_MODEL` 配置 `Irodori-TTS-v5-Small-MF` 或 MLX 8-bit。
+
+### 2. 参考音频选材与预处理（最影响最终听感）
+
+- **少而稳优于长而杂**：挑选 **2 至 4 段**（总原始时长约 20 至 50 秒、有效干声 15 至 35 秒）语速平稳、情绪中性、声区一致的礼貌或叙述型语料。不要贪长塞入 100 秒以上带情绪起伏、喘息、叹气或角色扮演腔的片段。
+- **基础声学体检**：确保参考音频无背景音乐与明显混响、无峰值削波（`peak < 0.99`）、底噪足够低，且几段参考的基频中位数接近（避免把高亢喊叫和低沉低语拼在一起）。
+- **提前拼接成单条 WAV**：虽然 `Irodori-TTS` 支持 `ref_wavs` 列表（总上限 120 秒），但仓库的 `voices.json` 与 `scripts/generate_cache.py` 使用单个 `ref_wav` 路径计算缓存指纹。最省事的做法是提前把挑好的 2 至 4 段干声统一重采样为 48 kHz 单声道并拼成一条 WAV（段间可留约 0.2 至 0.3 秒静音），这样 Colab 离线生成、本机 `make cache` 与后续 `--reroll` 共享同一份输入。
+
+### 3. Colab T4 离线批量生成与本机原子导入
+
+1. **选卡与成本控制**：直接选用 **标准 T4**（`1.32 CU/hr`）。实测标准 T4 分配稳定（13 至 24 秒就绪），160 条生成加全量 ASR 筛查重抽总共约 11 分钟、实耗约 0.33 CU；不必排队等高频 `503` 的 L4/A100/H100。
+2. **直接复用仓库脚本与词表**：在 Colab 中克隆本仓库（或上传 `scripts/tts_worker.py`），直接导入 `PHRASE_VARIANTS`、`measure_f0_and_normalize`、`MIN_F0_HZ`、`MIN_PEAK` 和 `cache_key`，不要手工抄写 160 条提示词或重写声学归一化逻辑。
+3. **推理参数基线**：
+   - 模型：`Aratako/Irodori-TTS-v5-Small` + `Aratako/Semantic-DACVAE-Japanese-32dim`
+   - 精度与设备：CUDA `bf16`（T4 显存峰值约 4.2 GB；若环境不支持 `bf16` 可改用 `fp16`）
+   - 采样：`num_steps=24`、`t_schedule_mode="nonuniform"`、`duration_scale=1.10`（按个人语速偏好微调）、固定种子 `101 + variant * 7`（失败时递增 `+1` 最多重试 4 次）
+   - 声学门禁：必须满足 `F0 >= 200 Hz`、`peak >= 0.08`、`0.4 <= duration_s <= 12.0` 并经过峰值限幅；`voice-notifyd` 加载 `manifest.json` 时也会再次强制拦截 `f0_med_hz < 200` 的条目。
+4. **全量 ASR 排雷 + 少量人工复听**：
+   - 全部 160 条生成完成后，在同一台 T4 上用 `kotoba-tech/kotoba-whisper-v2.0` 跑一遍日文转写，计算每条与目标文本的 CER。
+   - 对 `CER > 14%`（或明显吞字/多字）的条目自动换 3 个新种子重抽并择优，可自动修复大部分偶发错读。
+   - 对自动重抽后 CER 仍偏高的少数条目**人工实听确认**——Whisper 常把同音汉字（如 `操作`/`捜査`）或片假名缩写（如 `オーエムピー` 识别成 `OM`）判成高 CER，实际听感往往正常，不要只看数字反复重抽。
+5. **分片回传与本机原子发布**：
+   - 如果通过代理或 `colab` CLI 回传几百 MB 的 WAV 压缩包，先排除无关大文件（如优化器状态 `trainer_state.pt`）并按约 **25 MB** 切分（`split -b 25m`），避免在 ~50 MB 处被代理截断。
+   - 在本机将 WAV 解压到独立的不可变目录 `<base_dir>/cache/generations/<gen_id>/`（例如 `20261225-rf24-concat49s/`），将 `manifest.json` 中每条的 `wav` 路径改写为本机绝对路径（确保保留 `agent`、`event`、`variant`、`voice`、`lang`、`model`、`text`、`seed`、`fingerprint`、`duration_scale`、`wav`、`duration_s`、`sample_rate`、`f0_med_hz`、`peak` 字段）。
+   - 先备份现有 `<base_dir>/cache/manifest.json` 为 `manifest.<old-tag>.bak.json`（`generate_cache.py` 清理旧目录时会自动保护所有 `manifest*.json` 引用的世代目录），再将新 manifest 写到同目录临时文件后用 `mv` / `os.replace` 原子覆盖 `manifest.json`。`voice-notifyd` 会按 `mtime` 自动热重载，无需重启守护进程。
+6. **上线后的局部修音**：若日常使用中听出个别条目重音别扭，无需整池重做；本机有权重时直接跑 `scripts/generate_cache.py --reroll <agent:event#variant> --seed-offset 37`（或在 Colab 仅重抽对应键并合并进新世代目录）即可。
+
+### 4. 可以直接跳过的弯路
+
+| 常见直觉 | 实测结论与避坑原因 |
+|---|---|
+| “静态池也用 MeanFlow 4 步，生成更快” | MeanFlow 蒸馏正是声音发空与摩擦声的主因；切回非蒸馏 RF 24 步后干净度从 3.50 跳到 4.63–5.00，T4 生成全池也只需 ~10 分钟。 |
+| “直接拿 MeanFlow 权重微调 LoRA 或做 Speaker Inversion” | `Irodori-TTS` 源码显式禁止用蒸馏权重初始化训练；即使在 RF 基座上训出 Speaker Inversion 嵌入，跨到 MF 推理时中位基频也会从 335 Hz 掉到 288.5 Hz 且 CER 升高。 |
+| “凑 10 分钟语料训个 RF LoRA 或拼 100 秒长参考，音色一定更像” | 带戏剧腔、叹气与停顿习惯的台词语料会污染 `duration_predictor` 与韵律；实测 10 分钟正式 LoRA 与 112.3 秒长参考在盲听中均输给精挑的 48.9 秒平稳参考。 |
+| “换 GPT-SoVITS 训小样本会不会更稳” | `v2ProPlus` 零样本（3.08/5）和 `v4` LoRA（1.88/5）在同源语料上均明显落后，且额外引入 `pyopenjtalk`（CMake/Cython）与 Apple Silicon MPS 兼容负担。 |
+| “看 WavLM-SV 相似度和 Whisper CER 最低的路线直接定案” | 客观指标只适合排雷，不能替代人耳盲听。本轮中 `B1_rf_ref120s` 的 CER 最低、`C10_rf_lora_best` 的嵌入方差最小，但盲听都输给了 `B0_rf_concat49s`。 |
+| “在 Colab 上必须抢 A100/H100/L4 才能做生成” | 高端卡下午时段高频 `503`，而 Irodori-TTS-v5-Small 推理显存峰值仅 ~4.2 GB，标准 T4 稳定、便宜且足够快。 |
+
+### 5. 如果你要自己对比模型或参数
+
+若你的目标语言、音色或上游版本与本调研不同，需要重新做小规模实验，建议沿用以下验证纪律以减少误判：
+
+- **固定测试集与固定种子**：准备 15 至 25 条覆盖短提醒、高密度片假名/专有名词和长句的固定测试句，每条绑定固定种子，不做挑优。
+- **先自动排雷，再单盲听测**：先用声学门禁 + ASR 排除明显崩溃的路线；对进入决赛的 2 至 4 条路线，统一做 **-18 dBFS 响度归一化**、去标签、乱序后盲听打分（分别记声线像真度、自然度/重音、干净度），避免“声音更大就觉得更好听”的响度偏差。
