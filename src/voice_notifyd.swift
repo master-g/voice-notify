@@ -196,7 +196,7 @@ private func runSelfTestRoute() -> Int32 {
     let busyIn = snap(name: "Test Mic", transport: "blue", mic: .busy)
     let unknownIn = snap(name: "Test Mic", transport: "blue", mic: .unknown(OSStatus(kAudioHardwareBadDeviceError)))
 
-    let cases: [(String, AudioDeviceSnapshot, AudioDeviceSnapshot, Bool, String)] = [
+    let strictCases: [(String, AudioDeviceSnapshot, AudioDeviceSnapshot, Bool, String)] = [
         ("bt_headphones_idle", snap(name: "AirPods Pro", transport: "blue"), idleIn, true, "headphones_ready"),
         ("bt_speaker_blocked", snap(name: "JBL Speaker", transport: "blue"), idleIn, false, "blocked_transport"),
         ("bt_soundbar_blocked", snap(name: "Living Room Soundbar", transport: "blue"), idleIn, false, "blocked_transport"),
@@ -213,14 +213,36 @@ private func runSelfTestRoute() -> Int32 {
         ("output_unknown_blocked", snap(id: AudioDeviceID(kAudioObjectUnknown), status: -1, name: "", transport: "unknown"), idleIn, false, "blocked_output_unknown"),
     ]
 
-    for (label, outS, inS, expectAllowed, expectPrefix) in cases {
-        let v = evaluateRouteSnapshots(output: outS, input: inS)
+    for (label, outS, inS, expectAllowed, expectPrefix) in strictCases {
+        let v = evaluateRouteSnapshots(output: outS, input: inS, requireHeadphones: true)
         if v.allowed != expectAllowed || !v.reason.hasPrefix(expectPrefix) {
-            fputs("[FAIL] route self-test \(label): got allowed=\(v.allowed) reason=\(v.reason)\n", stderr)
+            fputs("[FAIL] route self-test strict/\(label): got allowed=\(v.allowed) reason=\(v.reason)\n", stderr)
             return 1
         }
     }
-    print("[PASS] evaluateRouteSnapshots self-test (\(cases.count)/\(cases.count) cases)")
+
+    let defaultCases: [(String, AudioDeviceSnapshot, AudioDeviceSnapshot, Bool, String)] = [
+        ("bt_headphones_idle", snap(name: "AirPods Pro", transport: "blue"), idleIn, true, "headphones_ready"),
+        ("builtin_speakers_allowed", snap(name: "MacBook Pro Speakers", transport: "bltn", ds: "Internal Speakers", dsCode: "ispk"), idleIn, true, "output_ready"),
+        ("bt_speaker_allowed", snap(name: "JBL Speaker", transport: "blue"), idleIn, true, "output_ready"),
+        ("usb_unnamed_allowed", snap(name: "   ", transport: "usb"), idleIn, true, "output_ready"),
+        ("hdmi_allowed", snap(name: "Monitor Audio", transport: "hdmi"), idleIn, true, "output_ready"),
+        ("virt_allowed", snap(name: "Virtual Audio Device", transport: "virt"), idleIn, true, "output_ready"),
+        ("mic_busy_still_blocked", snap(name: "MacBook Pro Speakers", transport: "bltn", ds: "Internal Speakers", dsCode: "ispk"), busyIn, false, "blocked_mic_busy"),
+        ("mic_unknown_still_blocked", snap(name: "MacBook Pro Speakers", transport: "bltn", ds: "Internal Speakers", dsCode: "ispk"), unknownIn, false, "blocked_mic_unknown"),
+        ("output_unknown_still_blocked", snap(id: AudioDeviceID(kAudioObjectUnknown), status: -1, name: "", transport: "unknown"), idleIn, false, "blocked_output_unknown"),
+    ]
+
+    for (label, outS, inS, expectAllowed, expectPrefix) in defaultCases {
+        let v = evaluateRouteSnapshots(output: outS, input: inS)
+        if v.allowed != expectAllowed || !v.reason.hasPrefix(expectPrefix) {
+            fputs("[FAIL] route self-test default/\(label): got allowed=\(v.allowed) reason=\(v.reason)\n", stderr)
+            return 1
+        }
+    }
+
+    let total = strictCases.count + defaultCases.count
+    print("[PASS] evaluateRouteSnapshots self-test (\(total)/\(total) cases)")
     return 0
 }
 
@@ -234,7 +256,11 @@ private func looksLikeSpeaker(_ name: String) -> Bool {
     return false
 }
 
-func evaluateRouteSnapshots(output outSnap: AudioDeviceSnapshot, input inSnap: AudioDeviceSnapshot) -> RouteVerdict {
+func evaluateRouteSnapshots(
+    output outSnap: AudioDeviceSnapshot,
+    input inSnap: AudioDeviceSnapshot,
+    requireHeadphones: Bool = false
+) -> RouteVerdict {
     if outSnap.status != noErr || outSnap.id == AudioDeviceID(kAudioObjectUnknown) {
         return RouteVerdict(
             allowed: false,
@@ -253,15 +279,21 @@ func evaluateRouteSnapshots(output outSnap: AudioDeviceSnapshot, input inSnap: A
     let isBT = tr == "blue" && !looksLikeSpeaker(trimmedName)
     let isWiredHP = tr == "bltn" && (lowerDSCode == "hdpn" || lowerDS.contains("headphone") || outSnap.dataSource.contains("耳机"))
     let isUSB = tr == "usb" && !trimmedName.isEmpty && !looksLikeSpeaker(trimmedName)
+    let isHeadphones = isBT || isWiredHP || isUSB
 
-    if !(isBT || isWiredHP || isUSB) {
+    if requireHeadphones && !isHeadphones {
         return RouteVerdict(allowed: false, reason: "blocked_transport:\(tr):\(outSnap.name)", output: outSnap, input: inSnap)
     }
 
     // Fail-closed microphone gate: only explicit .idle is permitted.
     switch inSnap.micState {
     case .idle:
-        return RouteVerdict(allowed: true, reason: "headphones_ready", output: outSnap, input: inSnap)
+        return RouteVerdict(
+            allowed: true,
+            reason: isHeadphones ? "headphones_ready" : "output_ready",
+            output: outSnap,
+            input: inSnap
+        )
     case .busy:
         return RouteVerdict(allowed: false, reason: "blocked_mic_busy:\(inSnap.name)", output: outSnap, input: inSnap)
     case .unknown(let st):
@@ -269,7 +301,7 @@ func evaluateRouteSnapshots(output outSnap: AudioDeviceSnapshot, input inSnap: A
     }
 }
 
-func checkRoute() -> RouteVerdict {
+func checkRoute(requireHeadphones: Bool = false) -> RouteVerdict {
     let (outID, outStatus) = defaultDeviceIDWithStatus(selector: kAudioHardwarePropertyDefaultOutputDevice)
     let (inID, inStatus) = defaultDeviceIDWithStatus(selector: kAudioHardwarePropertyDefaultInputDevice)
     let outDS = dataSourceInfo(outID, scope: kAudioDevicePropertyScopeOutput)
@@ -314,7 +346,7 @@ func checkRoute() -> RouteVerdict {
         micState: micState
     )
 
-    return evaluateRouteSnapshots(output: outSnap, input: inSnap)
+    return evaluateRouteSnapshots(output: outSnap, input: inSnap, requireHeadphones: requireHeadphones)
 }
 
 // MARK: - Volume, Lock & Socket Framing Safety Helpers
@@ -595,6 +627,7 @@ final class VoiceNotifyDaemon {
     let ttsTimeoutSec: TimeInterval
     let useTTS: Bool
     let allowSimRoute: Bool
+    let requireHeadphones: Bool
     let manifestPath: String
     let logPath: String
 
@@ -614,7 +647,14 @@ final class VoiceNotifyDaemon {
     private var boundSockIno: ino_t? = nil
     private var sigSources: [DispatchSourceSignal] = []
 
-    init(baseDir: String, ttsSockPath: String?, ttsTimeoutSec: TimeInterval, useTTS: Bool, allowSimRoute: Bool) {
+    init(
+        baseDir: String,
+        ttsSockPath: String?,
+        ttsTimeoutSec: TimeInterval,
+        useTTS: Bool,
+        allowSimRoute: Bool,
+        requireHeadphones: Bool = false
+    ) {
         self.baseDir = baseDir
         self.sockPath = "\(baseDir)/notify.sock"
         self.lockPath = "\(baseDir)/.notifyd.lock"
@@ -622,6 +662,7 @@ final class VoiceNotifyDaemon {
         self.ttsTimeoutSec = ttsTimeoutSec
         self.useTTS = useTTS
         self.allowSimRoute = allowSimRoute
+        self.requireHeadphones = requireHeadphones
         self.manifestPath = "\(baseDir)/cache/manifest.json"
         self.logPath = "\(baseDir)/logs/daemon.jsonl"
     }
@@ -736,17 +777,69 @@ final class VoiceNotifyDaemon {
             guard allowSimRoute else {
                 return (false, "blocked_sim_route_disabled", "SIM:Disabled")
             }
-            switch sim {
-            case "airpods_ok": return (true, "headphones_ready", "SIM:AirPods")
-            case "airpods_call": return (false, "blocked_mic_busy:SIM:AirPods", "SIM:AirPods")
-            case "mic_unknown": return (false, "blocked_mic_unknown:-1:SIM:UnknownMic", "SIM:UnknownMic")
-            case "speakers": return (false, "blocked_transport:bltn:MacBook Pro Speakers", "SIM:Speakers")
-            case "hdmi": return (false, "blocked_transport:hdmi:U27N3G6R4B", "SIM:HDMI")
-            case "virt": return (false, "blocked_transport:virt:LarkAudioDevice", "SIM:Lark")
-            default: return (false, "blocked_unknown_sim:\(sim)", sim)
+            func simSnap(
+                name: String,
+                transport: String,
+                ds: String = "",
+                dsCode: String = "",
+                mic: MicrophoneState = .idle
+            ) -> AudioDeviceSnapshot {
+                AudioDeviceSnapshot(
+                    id: 1,
+                    status: noErr,
+                    name: name,
+                    uid: "sim-uid",
+                    transport: transport,
+                    dataSource: ds,
+                    dataSourceFourCC: dsCode,
+                    micState: mic
+                )
             }
+            let idleIn = simSnap(name: "SIM:Mic", transport: "blue", mic: .idle)
+            let verdict: RouteVerdict
+            switch sim {
+            case "airpods_ok":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "SIM:AirPods", transport: "blue"),
+                    input: idleIn,
+                    requireHeadphones: requireHeadphones
+                )
+            case "airpods_call":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "SIM:AirPods", transport: "blue"),
+                    input: simSnap(name: "SIM:AirPods", transport: "blue", mic: .busy),
+                    requireHeadphones: requireHeadphones
+                )
+            case "mic_unknown":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "SIM:AirPods", transport: "blue"),
+                    input: simSnap(name: "SIM:UnknownMic", transport: "blue", mic: .unknown(-1)),
+                    requireHeadphones: requireHeadphones
+                )
+            case "speakers":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "MacBook Pro Speakers", transport: "bltn", ds: "Internal Speakers", dsCode: "ispk"),
+                    input: idleIn,
+                    requireHeadphones: requireHeadphones
+                )
+            case "hdmi":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "U27N3G6R4B", transport: "hdmi"),
+                    input: idleIn,
+                    requireHeadphones: requireHeadphones
+                )
+            case "virt":
+                verdict = evaluateRouteSnapshots(
+                    output: simSnap(name: "LarkAudioDevice", transport: "virt"),
+                    input: idleIn,
+                    requireHeadphones: requireHeadphones
+                )
+            default:
+                return (false, "blocked_unknown_sim:\(sim)", sim)
+            }
+            return (verdict.allowed, verdict.reason, verdict.output.name)
         }
-        let v = checkRoute()
+        let v = checkRoute(requireHeadphones: requireHeadphones)
         return (v.allowed, v.reason, v.output.name)
     }
 
@@ -887,7 +980,7 @@ final class VoiceNotifyDaemon {
 
         if event == "ping" {
             loadManifestIfNeeded(force: false)
-            let v = checkRoute()
+            let v = checkRoute(requireHeadphones: requireHeadphones)
             lock.lock()
             let clipCount = manifestClipCount
             let poolCount = manifestPools.count
@@ -904,6 +997,7 @@ final class VoiceNotifyDaemon {
                 "pools": poolCount,
                 "tts_sock_present": useTTS && access(ttsSockPath, F_OK) == 0,
                 "allow_sim_route": allowSimRoute,
+                "require_headphones": requireHeadphones,
             ]
             let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
             return out + "\n"
@@ -1081,7 +1175,7 @@ final class VoiceNotifyDaemon {
             log(["action": "ttl_dropped_final", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(finalAge * 100) / 100])
             return
         }
-        let finalVerdict = checkRoute()
+        let finalVerdict = checkRoute(requireHeadphones: requireHeadphones)
         if !finalVerdict.allowed {
             log([
                 "action": "blocked_preplay_final",
@@ -1119,7 +1213,7 @@ final class VoiceNotifyDaemon {
                 return
             }
             if now >= nextRouteCheck {
-                let v = checkRoute()
+                let v = checkRoute(requireHeadphones: requireHeadphones)
                 if !v.allowed {
                     player.stop()
                     log([
@@ -1406,7 +1500,7 @@ final class VoiceNotifyDaemon {
             }
         }
         loadManifestIfNeeded(force: true)
-        _ = checkRoute() // Warm up CoreAudio handle before accepting connections
+        _ = checkRoute(requireHeadphones: requireHeadphones) // Warm up CoreAudio handle before accepting connections
         try safeUnlinkSocketIfMatch(path: sockPath, expectedDev: nil, expectedIno: nil)
 
         serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -1458,6 +1552,7 @@ final class VoiceNotifyDaemon {
             "tts_sock": ttsSockPath,
             "use_tts": useTTS,
             "allow_sim_route": allowSimRoute,
+            "require_headphones": requireHeadphones,
             "pid": getpid(),
         ])
 
@@ -1582,14 +1677,40 @@ final class VoiceNotifyDaemon {
 
 signal(SIGPIPE, SIG_IGN)
 let args = CommandLine.arguments
-if args.contains("--self-test-route") {
+var baseDir = defaultBaseDir
+var ttsSockOverride: String? = nil
+var ttsTimeoutSec: TimeInterval = 45.0
+var useTTS = true
+var allowSimRoute = false
+var requireHeadphones = false
+var selfTestRoute = false
+var checkRouteOnly = false
+
+var idx = 1
+while idx < args.count {
+    switch args[idx] {
+    case "--base-dir": if idx + 1 < args.count { baseDir = args[idx + 1]; idx += 1 }
+    case "--tts-sock": if idx + 1 < args.count { ttsSockOverride = args[idx + 1]; idx += 1 }
+    case "--tts-timeout": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { ttsTimeoutSec = v; idx += 1 }
+    case "--no-tts": useTTS = false
+    case "--allow-sim-route": allowSimRoute = true
+    case "--require-headphones": requireHeadphones = true
+    case "--self-test-route": selfTestRoute = true
+    case "--check-route": checkRouteOnly = true
+    default: break
+    }
+    idx += 1
+}
+
+if selfTestRoute {
     exit(runSelfTestRoute())
 }
-if args.contains("--check-route") {
-    let v = checkRoute()
+if checkRouteOnly {
+    let v = checkRoute(requireHeadphones: requireHeadphones)
     let obj: [String: Any] = [
         "allowed": v.allowed,
         "reason": v.reason,
+        "require_headphones": requireHeadphones,
         "output": [
             "name": v.output.name,
             "uid": v.output.uid,
@@ -1610,31 +1731,13 @@ if args.contains("--check-route") {
     exit(0)
 }
 
-var baseDir = defaultBaseDir
-var ttsSockOverride: String? = nil
-var ttsTimeoutSec: TimeInterval = 45.0
-var useTTS = true
-var allowSimRoute = false
-
-var idx = 1
-while idx < args.count {
-    switch args[idx] {
-    case "--base-dir": if idx + 1 < args.count { baseDir = args[idx + 1]; idx += 1 }
-    case "--tts-sock": if idx + 1 < args.count { ttsSockOverride = args[idx + 1]; idx += 1 }
-    case "--tts-timeout": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { ttsTimeoutSec = v; idx += 1 }
-    case "--no-tts": useTTS = false
-    case "--allow-sim-route": allowSimRoute = true
-    default: break
-    }
-    idx += 1
-}
-
 let daemon = VoiceNotifyDaemon(
     baseDir: baseDir,
     ttsSockPath: ttsSockOverride,
     ttsTimeoutSec: ttsTimeoutSec,
     useTTS: useTTS,
-    allowSimRoute: allowSimRoute
+    allowSimRoute: allowSimRoute,
+    requireHeadphones: requireHeadphones
 )
 do {
     try daemon.start()

@@ -22,8 +22,12 @@ IDLE_UNLOAD ?= 600
 # 0 = static clips only: the runtime TTS LaunchAgent is not started or health-checked.
 RUNTIME_TTS ?= 1
 RUNTIME_TTS_CLEAN := $(strip $(RUNTIME_TTS))
+# 1 = restrict playback to headphones/USB audio only; 0 (default) = allow any idle output device.
+REQUIRE_HEADPHONES ?= 0
+REQUIRE_HEADPHONES_CLEAN := $(strip $(REQUIRE_HEADPHONES))
 SOCKET_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--no-tts)
-DAEMON_PLIST_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--append-program-arg=--no-tts)
+ROUTE_ARGS := $(if $(filter 1,$(REQUIRE_HEADPHONES_CLEAN)),--require-headphones)
+DAEMON_PLIST_ARGS := $(strip $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--append-program-arg=--no-tts) $(if $(filter 1,$(REQUIRE_HEADPHONES_CLEAN)),--append-program-arg=--require-headphones))
 SWIFT_CACHE ?= /tmp/swift-module-cache-$(UID_NUM)
 
 help: ## Show available make targets
@@ -128,13 +132,13 @@ status: ## Show LaunchAgent status, live CoreAudio route gate, and verify 0600 s
 		echo "not loaded"; rc=1; \
 	fi; \
 	echo "=== route ==="; \
-	if [ -x "$(PREFIX)/voice-notifyd" ]; then "$(PREFIX)/voice-notifyd" --check-route; else ./build/voice-notifyd --check-route; fi; \
+	if [ -x "$(PREFIX)/voice-notifyd" ]; then "$(PREFIX)/voice-notifyd" --check-route $(ROUTE_ARGS); else ./build/voice-notifyd --check-route $(ROUTE_ARGS); fi; \
 	echo "=== sockets ==="; \
 	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" $(SOCKET_ARGS) || rc=1; \
 	exit $$rc
 
-check-route: build ## Print current CoreAudio headphone/mic gate verdict as JSON
-	./build/voice-notifyd --check-route
+check-route: build ## Print current CoreAudio output/mic gate verdict as JSON (set REQUIRE_HEADPHONES=1 for headphones-only)
+	./build/voice-notifyd --check-route $(ROUTE_ARGS)
 
 test: build ## Run full dry-run verification and regression test suite
 	python3 scripts/verify_daemon.py

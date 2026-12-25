@@ -1,6 +1,6 @@
 # voice-notify
 
-> Local, privacy-oriented Japanese voice notification daemon for AI coding agents on macOS (Apple Silicon): native Swift CoreAudio headphone gate + in-memory `AVAudioPlayer` playback + optional runtime Irodori-TTS v5 synthesis.
+> Local, privacy-oriented Japanese voice notification daemon for AI coding agents on macOS (Apple Silicon): native Swift CoreAudio mic & optional headphone gate + in-memory `AVAudioPlayer` playback + optional runtime Irodori-TTS v5 synthesis.
 
 **[简体中文简介](#简体中文简介)** · **[Architecture](#architecture)** · **[Privacy & Audio Gates](#privacy--audio-gates)** · **[Quick Start](#quick-start)** · **[Voice Quality Research & Replication Guide](#voice-quality-research--replication-guide)** · **[Agent Hook Setup](#agent-hook-setup)** · **[Agent Blueprint Prompts](#agent-blueprint-prompts)** · **[Local Data & Privacy](#local-data--privacy)** · **[Legal & Audio Notice](#legal--audio-notice)**
 
@@ -13,7 +13,7 @@ When running multiple coding agents (Claude Code, Antigravity, Codex, etc.) in p
 `voice-notify` addresses this with a two-tier local architecture:
 
 - **Low-latency native Swift hook client (`voice-notify-hook`)**: Bounded non-blocking stdin read, bounded UDS socket timeout (`SO_NOSIGPIPE`), always exits `0` (with `--emit-empty-json` emitting `{}` for strict hook contracts).
-- **In-memory playback under load (`voice-notifyd`)**: Runs with `ProcessType=Interactive`, preloads WAV clips into RAM via `AVFoundation` (`AVAudioPlayer(data:)`) to reduce playback stutter from storage/CPU contention, and polls CoreAudio routing (~60 ms interval) during playback to stop if headphones disconnect or a microphone becomes active.
+- **In-memory playback under load (`voice-notifyd`)**: Runs with `ProcessType=Interactive`, preloads WAV clips into RAM via `AVFoundation` (`AVAudioPlayer(data:)`) to reduce playback stutter from storage/CPU contention, and polls CoreAudio routing (~60 ms interval) during playback to stop if a microphone becomes active (or if headphones disconnect when `--require-headphones` / `REQUIRE_HEADPHONES := 1` is enabled).
 - **Two-tier routing (0-GPU fast path + runtime TTS)**:
   - Standard events (`stop`, `permission_prompt`, `needs_input`, `error`, `notification`, `auth_success`) select non-repeatingly from a pre-generated multi-variant Japanese clip pool (`manifest.json`) in memory without waking the GPU or Python worker.
   - Dynamic events (`--project`, `--text`, or `--include-context` extracting `cwd`/`tool_name` from hook stdin) or uncached scenarios route over a `0600` Unix Domain Socket (`tts.sock`) to `scripts/tts_worker.py` (SHA-256 fingerprint-keyed disk cache + automatic MPS idle unload + automatic fallback to static cache on timeout/error).
@@ -32,7 +32,7 @@ voice-notify-hook (Swift)
    ▼
 voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
    ├── Priority queue (permission > needs_input/error > stop) & dedup w/ rollback
-   ├── CoreAudio Gate #1 (pre-synth): headphone transport + fail-closed mic_state == idle
+   ├── CoreAudio Gate #1 (pre-synth): fail-closed mic_state == idle (+ optional headphone gate)
    ├── Tier 1 (static event)  ──▶ manifest.json multi-variant pool (0 GPU, 0 cold start)
    ├── Tier 2 (dynamic/miss)  ──▶ tts.sock (0600) ──▶ tts_worker.py (Irodori-TTS v5, MPS or MLX)
    │                                                    ├── Strict schema & tag-strip defense
@@ -49,7 +49,7 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
 
 | Layer | Enforcement |
 |---|---|
-| **Output routing** | Allows only non-speaker Bluetooth (`blue`), wired headphones (`bltn` with `'hdpn'` FourCC or `headphone`/`耳机`), or named non-speaker USB audio (rejects unnamed USB devices and `speaker`/`扬声器`/`スピーカー`/`soundbar`/`display`/`monitor`/`hdmi`). |
+| **Output routing** | By default (`REQUIRE_HEADPHONES=0`), allows any valid default output device whenever the microphone is idle. When explicitly restricted (`REQUIRE_HEADPHONES := 1` in `local.mk` / `--require-headphones`), allows only non-speaker Bluetooth (`blue`), wired headphones (`bltn` with `'hdpn'` FourCC or `headphone`/`耳机`), or named non-speaker USB audio (rejects unnamed USB devices and `speaker`/`扬声器`/`スピーカー`/`soundbar`/`display`/`monitor`/`hdmi`). |
 | **Microphone gate (fail-closed)** | Reads `kAudioDevicePropertyDeviceIsRunningSomewhere` on `default_input` (`kAudioObjectPropertyScopeInput`) only — never trusts output device `in_running`. Missing device or CoreAudio error maps to `unknown(OSStatus)` and blocks playback. |
 | **Mid-playback watchdog** | Polls CoreAudio routing every ~60 ms while playing and calls `player.stop()` if routing becomes disallowed. Note that polling introduces a small detection window rather than an instantaneous hardware mute. |
 | **Production anti-bypass** | `sim_route` / `sim_route_post` are rejected in production (`sim_route_disabled`). Only `--allow-sim-route` enables them for testing and forces `dry_run = true`. |
@@ -236,6 +236,10 @@ For full tables, hyperparameters, and methodology, see [docs/research/voice-clon
 
 > `voice-notify-hook` suppresses a Claude Code `Stop` while its `background_tasks` array is non-empty (the turn is paused, not finished); `StopFailure` and other events still alert.
 
+#### Optional: headphones-only playback
+
+By default, `voice-notifyd` plays on any active default output device as long as the microphone is idle (`REQUIRE_HEADPHONES ?= 0`). To restrict playback to headphones/USB audio only, set `REQUIRE_HEADPHONES := 1` in `local.mk` and run `make install-agent` (passes `--require-headphones` to `voice-notifyd`).
+
 #### Optional: static clips only (no runtime TTS)
 
 Set `RUNTIME_TTS := 0` in `local.mk` and run `make disable-tts`. Alerts that carry a tool or project name then play the generic pre-generated clip. Later `make install-agent`, `make restart`, and `make status` runs keep the worker off. To re-enable it, remove that line and run `make install-agent`.
@@ -399,7 +403,7 @@ Add first-class support for the `[AGENT_NAME]` coding harness to `voice-notify`:
 |---|---|
 | `make build` | Compile `build/voice-notifyd` and `build/voice-notify-hook` |
 | `make test` | Run end-to-end dry-run & security regression suite (`scripts/verify_daemon.py`) |
-| `make check-route` | Print current CoreAudio headphone/mic gate verdict as JSON |
+| `make check-route` | Print current CoreAudio output/mic gate verdict as JSON (add `REQUIRE_HEADPHONES=1` to test headphones-only mode) |
 | `make cache` | Pre-generate all 160 Japanese clips into an immutable `cache/generations/<id>/` directory |
 | `make cache-incremental` | Reuse verified matching clips from `manifest.json` and synthesize only new/changed variants |
 | `make install-voice-summary` | Enable the Claude Code spoken-summary mod (sends replies to Claude Haiku) |
@@ -444,7 +448,7 @@ Always redact session IDs, device names, and custom text before attaching logs t
 
 面向 Apple Silicon macOS 的本地日语语音事件通知系统，适用于 Claude Code、Antigravity、Codex 等 AI 编程代理：
 
-- **隐私门禁防外放**：进程内 CoreAudio 路由检测，仅在蓝牙耳机、有线耳机或具名非扬声器 USB 音频连接且默认输入麦克风明确空闲（`idle`，读取失败或未知一律闭锁）时播报；合成前、合成后及播放期间约每 60 ms 持续复核，摘耳机或开麦即停播。
+- **隐私门禁可配置**：进程内 CoreAudio 路由检测，默认在任意有效输出设备且默认输入麦克风明确空闲（`idle`，读取失败或未知一律闭锁）时播报；在 `local.mk` 设置 `REQUIRE_HEADPHONES := 1`（或传 `--require-headphones`）时收紧为仅蓝牙耳机、有线耳机或具名非扬声器 USB 音频可播。合成前、合成后及播放期间约每 60 ms 持续复核，开麦（或限制模式下摘耳机）即停播。
 - **高负载防卡顿**：守护进程以 `ProcessType=Interactive` 运行，使用 `AVAudioPlayer(data:)` 将 WAV 整段预加载进内存后播放；固定场景直接走 `manifest.json` 多变体池零 GPU 轮播，带动态参数或缓存未命中时才走 `tts.sock` 实时合成并在空闲后自动卸载模型。
 - **合规解耦与 Agent 复刻**：仓库不含任何第三方音频或模型权重，音色与参考音频通过外部 `<base_dir>/voices.json` 配置（示例见 [config/voices.example.json](./config/voices.example.json)），本机路径通过忽略的 `local.mk` 或环境变量覆盖；上方 [Agent Blueprint Prompts](#agent-blueprint-prompts) 提供了可直接交给 Claude Code / Codex / Antigravity 用于从零复刻、跨平台/换 TTS 引擎移植或扩展新 harness 的提示词。
 - **音色路线研究与 Colab 离线复刻**：实测表明 4 步 MeanFlow 蒸馏是发空与摩擦声的主因，非蒸馏 `Irodori-TTS-v5-Small`（RF 24 步）配合 2–4 段平稳干声零样本在三轮盲听中胜过 RF LoRA、Speaker Inversion、112 秒长参考与 GPT-SoVITS；用 Colab 标准 T4 离线生成全套 160 条静态池（含 Whisper ASR 自动筛查重抽）约需 11 分钟 / 0.33 CU，本地设为 `RUNTIME_TTS := 0` 即可零 GPU 占用运行。完整实验数据、复刻步骤与避坑清单见 [docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md) 与 [docs/research/realtime-tts.md](./docs/research/realtime-tts.md)。

@@ -336,6 +336,7 @@ def check_worker_and_generator_unit() -> None:
                 sys.executable,
                 str(RENDER_PLIST_PY),
                 "--append-program-arg=--no-tts",
+                "--append-program-arg=--require-headphones",
                 str(REPO / "config" / "com.local.voice-notify.plist.template"),
                 str(cli_plist),
                 "__PREFIX__=/opt/bin",
@@ -345,16 +346,23 @@ def check_worker_and_generator_unit() -> None:
         )
         subprocess.check_call(["plutil", "-lint", str(cli_plist)], stdout=subprocess.DEVNULL)
         cli_loaded = plistlib.loads(cli_plist.read_bytes())
-        assert cli_loaded["ProgramArguments"][-1] == "--no-tts", cli_loaded
+        assert cli_loaded["ProgramArguments"][-2:] == ["--no-tts", "--require-headphones"], cli_loaded
 
     make_off = subprocess.check_output(["make", "-n", "-C", str(REPO), "install-agent", "RUNTIME_TTS=0 "], text=True)
     assert "--append-program-arg=--no-tts" in make_off, make_off
+    assert "--append-program-arg=--require-headphones" not in make_off, make_off
     assert "launchctl disable" in make_off, make_off
     assert "com.local.voice-notify-tts.plist" in make_off, make_off
 
-    make_on = subprocess.check_output(["make", "-n", "-C", str(REPO), "install-agent", "RUNTIME_TTS=1"], text=True)
+    make_on = subprocess.check_output(["make", "-n", "-C", str(REPO), "install-agent", "RUNTIME_TTS=1", "REQUIRE_HEADPHONES=1 "], text=True)
     assert "launchctl enable" in make_on, make_on
     assert "--append-program-arg=--no-tts" not in make_on, make_on
+    assert "--append-program-arg=--require-headphones" in make_on, make_on
+
+    make_default_route = subprocess.check_output(["make", "-n", "-C", str(REPO), "check-route"], text=True)
+    assert "--require-headphones" not in make_default_route, make_default_route
+    make_hp_route = subprocess.check_output(["make", "-n", "-C", str(REPO), "check-route", "REQUIRE_HEADPHONES=1"], text=True)
+    assert "--require-headphones" in make_hp_route, make_hp_route
 
     # Cache key varies with codec_id, ref_wav, and duration_scale
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
@@ -1142,7 +1150,7 @@ def check_prod_daemon_security_and_locks() -> None:
             assert sock.exists(), "Prod daemon socket did not appear"
 
             ping = send_uds(str(sock), {"agent": "claude", "event": "ping"})
-            assert ping["allow_sim_route"] is False and "mic_state" in ping
+            assert ping["allow_sim_route"] is False and ping["require_headphones"] is False and "mic_state" in ping
 
             r1 = send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-a", "sim_route": "airpods_ok", "dry_run": False})
             r2 = send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-b", "sim_route_post": "airpods_ok", "dry_run": True})
@@ -1395,9 +1403,11 @@ def main() -> None:
     # MEDIUM-05: Execute production Swift evaluateRouteSnapshots() directly across 14 device/mic snapshots
     subprocess.check_call([str(DAEMON_BIN), "--self-test-route"])
 
-    # Check --check-route schema includes fail-closed mic_state
+    # Check --check-route schema includes fail-closed mic_state and require_headphones toggle
     route_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route"]).decode("utf-8"))
-    assert "mic_state" in route_out["input"] and "allowed" in route_out, route_out
+    assert "mic_state" in route_out["input"] and "allowed" in route_out and route_out["require_headphones"] is False, route_out
+    route_hp_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route", "--require-headphones"]).decode("utf-8"))
+    assert "mic_state" in route_hp_out["input"] and "allowed" in route_hp_out and route_hp_out["require_headphones"] is True, route_hp_out
 
     # 1. Real TTSWorker IPC tests
     check_real_tts_worker_ipc()
@@ -1408,7 +1418,75 @@ def main() -> None:
     # 2b. Lost socket (e.g. external volume dropped and remounted) triggers a non-zero exit
     check_lost_socket_exits_nonzero()
 
-    # 3. Full end-to-end test suite with --allow-sim-route
+    # 2c. Default route policy (no --require-headphones): speakers/HDMI/virtual outputs allowed when mic is idle,
+    #     while mic busy/unknown still fail closed before TTS and post-synth.
+    with tempfile.TemporaryDirectory(prefix="vn-default-route-") as tmp_def:
+        def_base = Path(tmp_def)
+        def_cache = def_base / "cache"
+        def_cache.mkdir()
+        def_wav = def_cache / "def_v0.wav"
+        def_wav.write_bytes(b"RIFF")
+        def_rt_wav = def_cache / "def_rt.wav"
+        def_rt_wav.write_bytes(b"RIFF")
+        def_manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "v0", "wav": str(def_wav), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "perm", "wav": str(def_wav), "duration_s": 1.0, "f0_med_hz": 340.0},
+        }
+        (def_cache / "manifest.json").write_text(json.dumps(def_manifest), encoding="utf-8")
+
+        def_sock = str(def_base / "notify.sock")
+        def_log = def_base / "logs" / "daemon.jsonl"
+        def_mock_tts = MockTTSServer(def_base / "tts.sock", def_rt_wav)
+        def_proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(def_base), "--tts-timeout", "0.35", "--allow-sim-route"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(50):
+                if os.path.exists(def_sock) and os.stat(def_sock).st_mode & 0o777 == 0o600:
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(def_sock), "Default-route daemon socket did not appear"
+            def_ping = send_uds(def_sock, {"agent": "claude", "event": "ping"})
+            assert def_ping["require_headphones"] is False and def_ping["allow_sim_route"] is True, def_ping
+
+            for sim in ("speakers", "hdmi", "virt"):
+                r = send_uds(def_sock, {"agent": "claude", "event": "stop", "session": f"def-ok-{sim}", "sim_route": sim, "dry_run": True})
+                assert r["status"] == "enqueued", r
+            wait_for_log(
+                def_log,
+                lambda rs: sum(1 for r in rs if r.get("action") == "dry_run_play" and str(r.get("session", "")).startswith("def-ok-")) == 3,
+                desc="default mode allows speakers/hdmi/virt",
+            )
+
+            reqs_before_def = len(def_mock_tts.requests)
+            for sim in ("airpods_call", "mic_unknown"):
+                r = send_uds(def_sock, {"agent": "claude", "event": "stop", "project": "p", "session": f"def-blk-{sim}", "sim_route": sim, "dry_run": True})
+                assert r["status"] == "enqueued", r
+            wait_for_log(
+                def_log,
+                lambda rs: sum(1 for r in rs if r.get("action") == "blocked_preplay" and str(r.get("session", "")).startswith("def-blk-")) == 2,
+                desc="default mode still blocks busy/unknown mic",
+            )
+            assert len(def_mock_tts.requests) == reqs_before_def, "Mic-blocked route must not invoke runtime TTS!"
+
+            # Post-synth: switching to speakers still plays in default mode, while mic becoming busy blocks.
+            assert send_uds(def_sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "def-post-spk", "sim_route": "airpods_ok", "sim_route_post": "speakers", "dry_run": True})["status"] == "enqueued"
+            assert send_uds(def_sock, {"agent": "claude", "event": "permission_prompt", "tool": "Edit", "session": "def-post-mic", "sim_route": "speakers", "sim_route_post": "airpods_call", "dry_run": True})["status"] == "enqueued"
+            wait_for_log(
+                def_log,
+                lambda rs: any(r.get("session") == "def-post-spk" and r.get("action") == "dry_run_play" for r in rs)
+                and any(r.get("session") == "def-post-mic" and r.get("action") == "blocked_post_synth" for r in rs),
+                desc="default mode post-synth speaker allow & mic block",
+            )
+            print("[PASS] default route mode: speakers/HDMI/virt allowed when mic idle, busy/unknown mic still fail-closed")
+        finally:
+            def_mock_tts.close()
+            def_proc.terminate()
+            def_proc.wait(timeout=3)
+
+    # 3. Full end-to-end test suite with --allow-sim-route --require-headphones
     with tempfile.TemporaryDirectory(prefix="vn-test-") as tmp:
         base = Path(tmp)
         cache_dir = base / "cache"
@@ -1451,7 +1529,7 @@ def main() -> None:
         log_path = base / "logs" / "daemon.jsonl"
         mock_tts = MockTTSServer(tts_sock, rt_wav)
         proc = subprocess.Popen(
-            [str(DAEMON_BIN), "--base-dir", str(base), "--tts-timeout", "0.35", "--allow-sim-route"],
+            [str(DAEMON_BIN), "--base-dir", str(base), "--tts-timeout", "0.35", "--allow-sim-route", "--require-headphones"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -1466,7 +1544,7 @@ def main() -> None:
 
             # 3.1 Manifest double F0 gate rejected low-F0 clip (20 valid / 21 total, 18 pools)
             ping = send_uds(sock, {"agent": "claude", "event": "ping"})
-            assert ping["clips"] == 20 and ping["pools"] == 18 and ping["tts_sock_present"] is True and ping["allow_sim_route"] is True
+            assert ping["clips"] == 20 and ping["pools"] == 18 and ping["tts_sock_present"] is True and ping["allow_sim_route"] is True and ping["require_headphones"] is True
 
             # 3.2 sim_route with dry_run=False STILL forces dry_run_play (never real audio)
             r_h1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "h1-force-dry", "sim_route": "airpods_ok", "dry_run": False})
