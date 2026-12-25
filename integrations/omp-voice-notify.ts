@@ -48,7 +48,9 @@ function sendToDaemon(payload: Record<string, unknown>): void {
   const enriched: Record<string, unknown> = { ...payload }
   if (process.env.VOICE_NOTIFY_DRY_RUN === "1") enriched.dry_run = true
   const sim = process.env.VOICE_NOTIFY_SIM_ROUTE?.trim()
-  if (sim) enriched.sim_route = sim
+  if (sim && (process.env.VOICE_NOTIFY_ALLOW_SIM === "1" || process.env.VOICE_NOTIFY_DRY_RUN === "1")) {
+    enriched.sim_route = sim
+  }
 
   const line = JSON.stringify(enriched) + "\n"
   const p = new Promise<void>((resolve) => {
@@ -124,11 +126,18 @@ function isSubagent(ctx: Record<string, unknown>): boolean {
   return firstString(asRecord(ctx.agent).kind) === "sub"
 }
 
+function shouldSuppress(ctx: Record<string, unknown>): boolean {
+  if (isSubagent(ctx)) return true
+  if (typeof ctx.mode === "string" && ctx.mode !== "tui") return true
+  if (ctx.hasUI === false) return true
+  return false
+}
+
 export default function voiceNotifyOmp(omp: OmpLikeAPI): void {
   omp.on("session_stop", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    if (isSubagent(cx)) return
+    if (shouldSuppress(cx)) return
     const lastMsg = asRecord(ev.last_assistant_message)
     const isErr = lastMsg.stopReason === "error" || Boolean(firstString(lastMsg.errorMessage))
     sendToDaemon({
@@ -141,7 +150,7 @@ export default function voiceNotifyOmp(omp: OmpLikeAPI): void {
   omp.on("tool_approval_requested", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    if (isSubagent(cx)) return
+    if (shouldSuppress(cx)) return
     sendToDaemon({
       agent: AGENT_NAME,
       event: "permission_prompt",
@@ -152,7 +161,7 @@ export default function voiceNotifyOmp(omp: OmpLikeAPI): void {
   omp.on("tool_execution_start", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    if (ev.toolName !== "ask" || isSubagent(cx)) return
+    if (ev.toolName !== "ask" || shouldSuppress(cx)) return
     sendToDaemon({
       agent: AGENT_NAME,
       event: "needs_input",
@@ -163,7 +172,7 @@ export default function voiceNotifyOmp(omp: OmpLikeAPI): void {
   omp.on("tool_execution_end", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    if (ev.toolName !== "write" || ev.isError || isSubagent(cx)) return
+    if (ev.toolName !== "write" || ev.isError || shouldSuppress(cx)) return
     const xdev = asRecord(asRecord(asRecord(ev.result).details).xdev)
     if (xdev.tool !== "propose") return
     sendToDaemon({

@@ -1755,14 +1755,34 @@ await piBus.emit("tool_execution_end", {{ toolName: "plan_mode_complete", isErro
 await piBus.emit("session_shutdown", {{}}, tuiCtx("pi-ok"));
 await new Promise((r) => setTimeout(r, 120));
 
+// Batch 2b (2 active): plan_mode_complete consumes pendingPlan once on its own ui_prompt_start, then next confirm alerts
+await piBus.emit("tool_execution_end", {{ toolName: "plan_mode_complete", isError: false, result: {{ details: {{ plan: "Step 1" }} }} }}, tuiCtx("pi-plan-then-perm"));
+await piBus.emit("ui_prompt_start", {{ kind: "select", title: "Approve plan?" }}, tuiCtx("pi-plan-then-perm"));
+await piBus.emit("ui_prompt_start", {{ kind: "confirm", title: "Allow bash?" }}, tuiCtx("pi-plan-then-perm"));
+await piBus.emit("session_shutdown", {{}}, tuiCtx("drain"));
+await new Promise((r) => setTimeout(r, 120));
+
+// Batch 2c (3 active): ask_user without toolCallId cleans up pendingQuestions + interleaved headless abort doesn't clobber main TUI
+await piBus.emit("tool_execution_start", {{ toolName: "ask_user" }}, tuiCtx("pi-nocallid"));
+await piBus.emit("tool_execution_end", {{ toolName: "ask_user" }}, tuiCtx("pi-nocallid"));
+await piBus.emit("ui_prompt_start", {{ kind: "confirm", title: "Allow edit?" }}, tuiCtx("pi-nocallid"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "end_turn" }}] }}, tuiCtx("pi-interleaved"));
+await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "aborted" }}] }}, headlessCtx("pi-headless-interleaved"));
+await piBus.emit("agent_settled", {{}}, tuiCtx("pi-interleaved"));
+await piBus.emit("session_shutdown", {{}}, tuiCtx("drain"));
+await new Promise((r) => setTimeout(r, 120));
+
 const ompBus = makeBus();
 ompExt(ompBus);
 const ompMain = (sid) => ({{ agent: {{ kind: "main" }}, sessionManager: {{ getSessionId: () => sid }} }});
 const ompSub = (sid) => ({{ agent: {{ kind: "sub" }}, sessionManager: {{ getSessionId: () => sid }} }});
+const ompHeadless = (sid) => ({{ agent: {{ kind: "main" }}, mode: "json", hasUI: false, sessionManager: {{ getSessionId: () => sid }} }});
 
-// Suppressed OMP subagent
+// Suppressed OMP subagent and headless sessions
 await ompBus.emit("session_stop", {{ last_assistant_message: {{}} }}, ompSub("omp-sub"));
 await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompSub("omp-sub"));
+await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "end_turn" }} }}, ompHeadless("omp-headless"));
+await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompHeadless("omp-headless"));
 
 // Active OMP events (batched <= 4 with flush + drain pause):
 // Batch 3 (3 active): stop, error, approval
@@ -1793,6 +1813,11 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
                             ("pi-ask", "pi", "needs_input"),
                             ("pi-perm", "pi", "permission_prompt"),
                             ("pi-plan", "pi", "needs_input"),
+                            ("pi-plan-then-perm", "pi", "needs_input"),
+                            ("pi-plan-then-perm", "pi", "permission_prompt"),
+                            ("pi-nocallid", "pi", "needs_input"),
+                            ("pi-nocallid", "pi", "permission_prompt"),
+                            ("pi-interleaved", "pi", "stop"),
                             ("omp-ok", "omp", "stop"),
                             ("omp-err", "omp", "error"),
                             ("omp-perm", "omp", "permission_prompt"),
@@ -1803,7 +1828,18 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
                     timeout=4.0,
                     desc="Pi & OMP TypeScript extensions end-to-end delivery",
                 )
-                for suppressed_ext_sid in ("pi-headless", "pi-child", "pi-abort-msg", "pi-abort-flag", "omp-sub"):
+                assert sorted(
+                    r["ev"] for r in ext_rows if r.get("session") == "pi-plan-then-perm" and r.get("action") == "dry_run_play"
+                ) == ["needs_input", "permission_prompt"]
+                for suppressed_ext_sid in (
+                    "pi-headless",
+                    "pi-child",
+                    "pi-abort-msg",
+                    "pi-abort-flag",
+                    "pi-headless-interleaved",
+                    "omp-sub",
+                    "omp-headless",
+                ):
                     assert not any(r.get("session") == suppressed_ext_sid for r in ext_rows), f"Suppressed extension session leaked: {suppressed_ext_sid}"
 
             # 3.13 10 concurrent hooks via ThreadPoolExecutor

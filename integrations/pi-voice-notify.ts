@@ -57,7 +57,9 @@ function sendToDaemon(payload: Record<string, unknown>): void {
   const enriched: Record<string, unknown> = { ...payload }
   if (process.env.VOICE_NOTIFY_DRY_RUN === "1") enriched.dry_run = true
   const sim = process.env.VOICE_NOTIFY_SIM_ROUTE?.trim()
-  if (sim) enriched.sim_route = sim
+  if (sim && (process.env.VOICE_NOTIFY_ALLOW_SIM === "1" || process.env.VOICE_NOTIFY_DRY_RUN === "1")) {
+    enriched.sim_route = sim
+  }
 
   const line = JSON.stringify(enriched) + "\n"
   const p = new Promise<void>((resolve) => {
@@ -181,12 +183,12 @@ function shouldSuppress(ctx: Record<string, unknown>): boolean {
 }
 
 export default function voiceNotifyPi(pi: PiLikeAPI): void {
-  let lastStopError = ""
-  let lastAborted = false
+  const lastStopBySession = new Map<string, { err: string; aborted: boolean }>()
   const pendingQuestions = new Set<string>()
   let pendingPlan = false
 
-  const clearPending = () => {
+  const clearPending = (_event?: unknown, ctx?: unknown) => {
+    if (ctx !== undefined && shouldSuppress(asRecord(ctx))) return
     pendingQuestions.clear()
     pendingPlan = false
   }
@@ -195,36 +197,47 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
   pi.on("before_agent_start", clearPending)
   pi.on("agent_start", clearPending)
 
-  pi.on("agent_end", (event) => {
-    lastStopError = ""
-    lastAborted = false
+  pi.on("agent_end", (event, ctx) => {
     const ev = asRecord(event)
+    const cx = asRecord(ctx)
+    if (shouldSuppress(cx)) return
+    let err = ""
+    let aborted = false
     const messages = Array.isArray(ev.messages) ? ev.messages : []
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = asRecord(messages[i])
       if (msg.role === "assistant") {
         if (msg.stopReason === "error") {
-          lastStopError = firstString(msg.errorMessage, "error")
+          err = firstString(msg.errorMessage, "error")
         }
-        lastAborted = msg.stopReason === "aborted"
+        aborted = msg.stopReason === "aborted"
         break
       }
+    }
+    const sid = sessionIdOf(ev, cx)
+    lastStopBySession.delete(sid)
+    lastStopBySession.set(sid, { err, aborted })
+    if (lastStopBySession.size > 64) {
+      const oldest = lastStopBySession.keys().next().value
+      if (oldest !== undefined) lastStopBySession.delete(oldest)
     }
   })
 
   pi.on("agent_settled", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    const err = lastStopError
-    const aborted = ev.aborted === true || lastAborted
-    lastStopError = ""
-    lastAborted = false
+    if (shouldSuppress(cx)) return
+    const sid = sessionIdOf(ev, cx)
+    const state = lastStopBySession.get(sid)
+    lastStopBySession.delete(sid)
+    const err = state?.err ?? ""
+    const aborted = ev.aborted === true || state?.aborted === true
     // The user cancelled the run (Esc): nothing completed, so stay silent.
-    if (aborted || shouldSuppress(cx)) return
+    if (aborted) return
     sendToDaemon({
       agent: AGENT_NAME,
       event: err ? "error" : "stop",
-      session: sessionIdOf(ev, cx),
+      session: sid,
     })
   })
 
@@ -246,11 +259,12 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
   pi.on("tool_execution_end", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    const callId = firstString(ev.toolCallId)
+    if (shouldSuppress(cx)) return
+    const callId = firstString(ev.toolCallId, ev.toolName)
     if (callId) pendingQuestions.delete(callId)
     if (ev.toolName !== "plan_mode_complete" || ev.isError) return
     const plan = firstString(asRecord(asRecord(ev.result).details).plan)
-    if (!plan || shouldSuppress(cx)) return
+    if (!plan) return
     pendingPlan = true
     sendToDaemon({
       agent: AGENT_NAME,
@@ -262,7 +276,12 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
   pi.on("ui_prompt_start", (event, ctx) => {
     const ev = asRecord(event)
     const cx = asRecord(ctx)
-    if (pendingQuestions.size > 0 || pendingPlan || shouldSuppress(cx)) return
+    if (shouldSuppress(cx)) return
+    if (pendingPlan) {
+      pendingPlan = false
+      return
+    }
+    if (pendingQuestions.size > 0) return
     sendToDaemon({
       agent: AGENT_NAME,
       event: ev.kind === "confirm" ? "permission_prompt" : "needs_input",
@@ -272,6 +291,7 @@ export default function voiceNotifyPi(pi: PiLikeAPI): void {
 
   pi.on("session_shutdown", () => {
     clearPending()
+    lastStopBySession.clear()
     return flushPending(250)
   })
 }
