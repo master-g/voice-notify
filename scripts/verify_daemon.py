@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import fcntl
 import importlib.util
 import json
 import os
@@ -594,6 +595,266 @@ def check_worker_and_generator_unit() -> None:
         assert json.loads(mpath.read_text("utf-8")) == gen1_manifest
         assert gen1_wav.read_bytes() == b"GEN1_WAV"
         assert not (cdir / "generations" / "20260101-000002").exists(), "Failed staging generation should be cleaned up"
+
+    # End-to-end build_generation_manifest: QA-retried & rerolled fingerprints, reuse, ref invalidation, mixed-model guard
+    with tempfile.TemporaryDirectory(prefix="vn-gencache-") as td:
+        base = Path(td)
+        cdir = base / "cache"
+        ref_wav = base / "ref.wav"
+        ref_wav.write_bytes(b"RIFF-REF-1")
+        (base / "voices.json").write_text(
+            json.dumps(
+                {
+                    "default_voice": "default",
+                    "voice_by_agent": {"claude": "default"},
+                    "voices": {
+                        "default": {
+                            "ref_wav": str(ref_wav),
+                            "style": "Clear polite announcer tone.",
+                            "duration_scale": 1.1,
+                            "seed": 101,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        vcfg = worker_mod.load_voice_config(base)
+        prof = vcfg.resolve_voice("claude")
+        assert prof is not None
+        mini_phrases = {("claude", "stop"): ["クロードの作業が完了しました。", "クロードのタスクが終わりました。"]}
+        synth_calls: list[tuple[str, int]] = []
+
+        def stub_synth(raw_text: str, _prof, seed: int, tmp_wav: Path) -> tuple[float, float, int, float]:
+            synth_calls.append((raw_text, seed))
+            if raw_text == mini_phrases[("claude", "stop")][0] and seed == 101:
+                return 1.2, 150.0, 24000, 0.5  # QA fail on attempt 0 -> retry at seed 102
+            tmp_wav.write_bytes(f"RIFF-{seed}".encode("utf-8"))
+            return 1.2, 345.0, 24000, 0.5
+
+        mpath = gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-rf24",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000001",
+        )
+        m1 = json.loads(mpath.read_text("utf-8"))
+        assert m1["claude:stop#0"]["seed"] == 102, m1["claude:stop#0"]
+        expected_fp0 = worker_mod.cache_key(
+            model_id="m-rf24",
+            codec_id="c-v1",
+            voice=prof.name,
+            ref_wav=prof.ref_wav,
+            text=mini_phrases[("claude", "stop")][0],
+            style=prof.style,
+            seed=102,
+            duration_scale=prof.duration_scale,
+        )
+        default_fp0 = worker_mod.cache_key(
+            model_id="m-rf24",
+            codec_id="c-v1",
+            voice=prof.name,
+            ref_wav=prof.ref_wav,
+            text=mini_phrases[("claude", "stop")][0],
+            style=prof.style,
+            seed=101,
+            duration_scale=prof.duration_scale,
+        )
+        assert m1["claude:stop#0"]["fingerprint"] == expected_fp0 and expected_fp0 != default_fp0
+
+        # Subsequent --reuse-existing must reuse QA-retried clip with 0 synthesis calls
+        synth_calls.clear()
+        mpath = gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-rf24",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                existing_manifest=m1,
+                reuse_existing=True,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000002",
+        )
+        assert len(synth_calls) == 0, f"Expected 0 synth calls on unchanged reuse, got {synth_calls}"
+        m2 = json.loads(mpath.read_text("utf-8"))
+
+        # Targeted --reroll on claude:stop#1 advances seed by >= 37, updates fingerprint, and is reusable
+        synth_calls.clear()
+        mpath = gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-rf24",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                existing_manifest=m2,
+                reroll_keys={"claude:stop#1"},
+                seed_offset=37,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000003",
+        )
+        assert len(synth_calls) == 1 and synth_calls[0][1] == 108 + 37, synth_calls
+        m3 = json.loads(mpath.read_text("utf-8"))
+        assert m3["claude:stop#1"]["seed"] == 145
+        expected_fp1 = worker_mod.cache_key(
+            model_id="m-rf24",
+            codec_id="c-v1",
+            voice=prof.name,
+            ref_wav=prof.ref_wav,
+            text=mini_phrases[("claude", "stop")][1],
+            style=prof.style,
+            seed=145,
+            duration_scale=prof.duration_scale,
+        )
+        assert m3["claude:stop#1"]["fingerprint"] == expected_fp1
+
+        synth_calls.clear()
+        mpath = gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-rf24",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                existing_manifest=m3,
+                reuse_existing=True,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000004",
+        )
+        assert len(synth_calls) == 0, f"Expected 0 synth calls after reroll reuse, got {synth_calls}"
+        m4 = json.loads(mpath.read_text("utf-8"))
+
+        # Modifying ref_wav must invalidate all clips on --reuse-existing
+        ref_wav.write_bytes(b"RIFF-REF-2-CHANGED")
+        synth_calls.clear()
+        gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-rf24",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                existing_manifest=m4,
+                reuse_existing=True,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000005",
+        )
+        # claude:stop#0 attempts 101 (QA fail) + 102 (pass), claude:stop#1 attempts 108 (pass) = 3 calls
+        assert len(synth_calls) == 3, synth_calls
+
+        # Offline/legacy manifest (different model, no fingerprint): mixed-model reroll refused unless --allow-mixed-pool
+        legacy_m = {
+            k: {**{ek: ev for ek, ev in v.items() if ek not in ("fingerprint", "config_fingerprint")}, "model": "Offline-RF24"}
+            for k, v in json.loads(mpath.read_text("utf-8")).items()
+        }
+        mixed_blocked = False
+        try:
+            gen_mod.publish_generation(
+                cdir,
+                lambda gd: gen_mod.build_generation_manifest(
+                    gd,
+                    voice_cfg=vcfg,
+                    model_id="m-local",
+                    codec_id="c-v1",
+                    model_label="Irodori-TTS-v5-Small-MF/model.safetensors",
+                    synthesize_clip_fn=stub_synth,
+                    existing_manifest=legacy_m,
+                    reroll_keys={"claude:stop#1"},
+                    allow_mixed_pool=False,
+                    phrases_map=mini_phrases,
+                ),
+                gen_id="20260101-000006",
+            )
+        except RuntimeError:
+            mixed_blocked = True
+        assert mixed_blocked, "Mixed-model --reroll must fail without --allow-mixed-pool"
+        assert not (cdir / "generations" / "20260101-000006").exists()
+
+        mpath = gen_mod.publish_generation(
+            cdir,
+            lambda gd: gen_mod.build_generation_manifest(
+                gd,
+                voice_cfg=vcfg,
+                model_id="m-local",
+                codec_id="c-v1",
+                model_label="Irodori-TTS-v5-Small-MF/model.safetensors",
+                synthesize_clip_fn=stub_synth,
+                existing_manifest=legacy_m,
+                reroll_keys={"claude:stop#1"},
+                allow_mixed_pool=True,
+                phrases_map=mini_phrases,
+            ),
+            gen_id="20260101-000007",
+        )
+        m_mixed = json.loads(mpath.read_text("utf-8"))
+        assert "fingerprint" not in m_mixed["claude:stop#0"], "Preserved legacy clip must not get a forged fingerprint"
+        assert m_mixed["claude:stop#1"]["model"] == "Irodori-TTS-v5-Small-MF/model.safetensors"
+
+    # Backup manifest protection, rollback-aware pruning, and single-writer flock in publish_generation
+    with tempfile.TemporaryDirectory(prefix="vn-prune-") as td:
+        cdir = Path(td) / "cache"
+
+        def make_gen(label: str):
+            def _b(gd: Path) -> dict[str, dict]:
+                w = gd / "clip.wav"
+                w.write_bytes(label.encode("utf-8"))
+                return {"claude:stop#0": {"wav": str(w), "f0_med_hz": 350.0}}
+
+            return _b
+
+        mpath = gen_mod.publish_generation(cdir, make_gen("G1"), gen_id="20260101-000001")
+        bak_path = cdir / "manifest.mf.bak.json"
+        shutil.copy2(mpath, bak_path)
+        gen_mod.publish_generation(cdir, make_gen("G2"), gen_id="20260101-000002")
+        gen_mod.publish_generation(cdir, make_gen("G3"), gen_id="20260101-000003")
+        gen_mod.publish_generation(cdir, make_gen("G4"), gen_id="20260101-000004")
+
+        gens = cdir / "generations"
+        assert (gens / "20260101-000001").is_dir(), "Backup manifest generation G1 must survive pruning"
+        assert not (gens / "20260101-000002").exists(), "Stale unreferenced generation G2 should be pruned"
+        assert (gens / "20260101-000003").is_dir(), "Previous active generation G3 should be kept"
+        assert (gens / "20260101-000004").is_dir(), "Current generation G4 should be kept"
+
+        # Simulate rollback of manifest.json back to G1, then publish G5: G1 and G5 survive while G4 is pruned
+        shutil.copy2(bak_path, mpath)
+        gen_mod.publish_generation(cdir, make_gen("G5"), gen_id="20260101-000005")
+        assert (gens / "20260101-000001").is_dir(), "Rolled-back generation G1 must survive pruning"
+        assert (gens / "20260101-000005").is_dir(), "New generation G5 must exist"
+        assert not (gens / "20260101-000004").exists(), "Superseded pre-rollback generation G4 should be pruned"
+
+        # Single-writer flock rejects concurrent publish_generation
+        lock_fd = os.open(str(cdir / ".generate-cache.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_blocked = False
+            try:
+                gen_mod.publish_generation(cdir, make_gen("G6"), gen_id="20260101-000006")
+            except RuntimeError:
+                lock_blocked = True
+            assert lock_blocked, "Concurrent publish_generation must fail when .generate-cache.lock is held"
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 
 def check_real_tts_worker_ipc() -> None:

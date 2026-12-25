@@ -9,6 +9,7 @@ Voice profiles and user-supplied licensed reference WAVs are loaded from <base_d
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -22,6 +23,8 @@ from tts_worker import (
     MIN_F0_HZ,
     MIN_PEAK,
     PHRASE_VARIANTS,
+    VoiceConfig,
+    VoiceProfile,
     cache_key,
     default_base_dir,
     default_codec_path,
@@ -35,9 +38,20 @@ from tts_worker import (
 KEEP_GENERATIONS = 2
 
 
-def reusable_clip(entry: dict | None, fingerprint: str) -> Path | None:
+def reusable_clip(
+    entry: dict | None,
+    fingerprint: str,
+    *,
+    expected_actual_fp: str | None = None,
+) -> Path | None:
     """Return the existing WAV only if it was generated from exactly the same inputs."""
-    if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+    if not isinstance(entry, dict):
+        return None
+    entry_fp = entry.get("fingerprint")
+    valid_fps = {fingerprint}
+    if expected_actual_fp is not None:
+        valid_fps.add(expected_actual_fp)
+    if entry_fp not in valid_fps:
         return None
     if float(entry.get("f0_med_hz", 0.0)) < MIN_F0_HZ:
         return None
@@ -87,7 +101,49 @@ def reroll_start_seed(default_seed: int, existing_entry: dict | None, seed_offse
     return default_seed + seed_offset
 
 
-def prune_old_generations(cache_dir: Path, keep_names: set[str], max_keep: int = KEEP_GENERATIONS) -> None:
+def _manifest_generation_names(manifest_path: Path, cache_dir: Path) -> set[str]:
+    gens_dir = (cache_dir / "generations").resolve()
+    refs: set[str] = set()
+    if not manifest_path.is_file() or manifest_path.name.endswith(".tmp"):
+        return refs
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return refs
+    if not isinstance(data, dict):
+        return refs
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        wav_str = entry.get("wav")
+        if not isinstance(wav_str, str) or not wav_str:
+            continue
+        try:
+            wav_parent = Path(wav_str).resolve().parent
+            if wav_parent.parent == gens_dir:
+                refs.add(wav_parent.name)
+        except OSError:
+            continue
+    return refs
+
+
+def referenced_generation_names(cache_dir: Path) -> set[str]:
+    """Return generation directory names referenced by manifest.json and any manifest*.json backups."""
+    refs: set[str] = set()
+    if not cache_dir.is_dir():
+        return refs
+    for mpath in cache_dir.glob("manifest*.json"):
+        refs.update(_manifest_generation_names(mpath, cache_dir))
+    return refs
+
+
+def prune_old_generations(
+    cache_dir: Path,
+    keep_names: set[str],
+    max_keep: int = KEEP_GENERATIONS,
+    *,
+    prev_active: set[str] | None = None,
+) -> None:
     gens_dir = cache_dir / "generations"
     if not gens_dir.is_dir():
         return
@@ -96,14 +152,19 @@ def prune_old_generations(cache_dir: Path, keep_names: set[str], max_keep: int =
         key=lambda d: d.name,
         reverse=True,
     )
-    retained = 0
-    for d in dirs:
-        if d.name in keep_names:
-            retained += 1
-            continue
-        if retained < max_keep:
-            retained += 1
-            continue
+    existing_names = {d.name for d in dirs}
+    pinned = keep_names & existing_names
+    if prev_active is None:
+        extra_keep = max(0, max_keep - len(pinned))
+        unpinned = [d for d in dirs if d.name not in pinned]
+    else:
+        active_in_pinned = len(prev_active & pinned) + (1 if (pinned - prev_active) else 0)
+        extra_keep = max(0, max_keep - active_in_pinned)
+        unpinned_prev = [d for d in dirs if d.name not in pinned and d.name in prev_active]
+        unpinned_rest = [d for d in dirs if d.name not in pinned and d.name not in prev_active]
+        unpinned = unpinned_prev + unpinned_rest
+
+    for d in unpinned[extra_keep:]:
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -121,27 +182,206 @@ def publish_generation(
     """
     ensure_volume_mounted(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    gens_root = cache_dir / "generations"
-    gens_root.mkdir(parents=True, exist_ok=True)
-
-    gid = gen_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    gen_dir = gens_root / gid
-    gen_dir.mkdir(parents=True, exist_ok=False)
-
+    lock_path = cache_dir / ".generate-cache.lock"
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
     try:
-        manifest = build_fn(gen_dir)
-        if not manifest:
-            raise RuntimeError("Generated manifest is empty")
-        manifest_path = cache_dir / "manifest.json"
-        tmp_manifest = manifest_path.with_suffix(".tmp")
-        tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_manifest, manifest_path)
-    except Exception:
-        shutil.rmtree(gen_dir, ignore_errors=True)
-        raise
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another generate_cache process holds lock: {lock_path}") from exc
 
-    prune_old_generations(cache_dir, keep_names={gid}, max_keep=keep_generations)
-    return cache_dir / "manifest.json"
+        gens_root = cache_dir / "generations"
+        gens_root.mkdir(parents=True, exist_ok=True)
+
+        gid = gen_id or f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        gen_dir = gens_root / gid
+        gen_dir.mkdir(parents=True, exist_ok=False)
+
+        manifest_path = cache_dir / "manifest.json"
+        tmp_manifest = cache_dir / f"manifest.{os.getpid()}.tmp"
+        prev_manifest_refs = _manifest_generation_names(manifest_path, cache_dir)
+
+        try:
+            manifest = build_fn(gen_dir)
+            if not manifest:
+                raise RuntimeError("Generated manifest is empty")
+            tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_manifest, manifest_path)
+        except Exception:
+            tmp_manifest.unlink(missing_ok=True)
+            shutil.rmtree(gen_dir, ignore_errors=True)
+            raise
+
+        post_refs = referenced_generation_names(cache_dir) | {gid}
+        prune_old_generations(
+            cache_dir,
+            keep_names=post_refs,
+            max_keep=keep_generations,
+            prev_active=prev_manifest_refs,
+        )
+        return manifest_path
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def build_generation_manifest(
+    gen_dir: Path,
+    *,
+    voice_cfg: VoiceConfig,
+    model_id: str,
+    codec_id: str,
+    model_label: str,
+    synthesize_clip_fn: Callable[[str, VoiceProfile, int, Path], tuple[float, float, int, float]],
+    voice_override: str | None = None,
+    seed_override: int | None = None,
+    existing_manifest: dict[str, dict] | None = None,
+    reuse_existing: bool = False,
+    reroll_keys: set[str] | None = None,
+    seed_offset: int = 37,
+    allow_mixed_pool: bool = False,
+    phrases_map: dict[tuple[str, str], list[str]] | None = None,
+) -> dict[str, dict]:
+    """Populate a staging generation directory and return its manifest dict (stdlib-safe for unit tests)."""
+    active_phrases = phrases_map if phrases_map is not None else PHRASE_VARIANTS
+    prev_manifest = existing_manifest or {}
+    active_reroll = reroll_keys or set()
+    total_target = sum(len(vs) for vs in active_phrases.values())
+
+    manifest: dict[str, dict] = {}
+    done = 0
+    reused = 0
+    for (agent, event), phrases in active_phrases.items():
+        prof = voice_cfg.resolve_voice(agent, requested=voice_override)
+        assert prof is not None
+        base_seed = seed_override if seed_override is not None else prof.seed
+
+        for v_idx, raw_text in enumerate(phrases):
+            entry_key = f"{agent}:{event}#{v_idx}"
+            out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
+
+            default_seed = base_seed + v_idx * 7
+            base_fp = cache_key(
+                model_id=model_id,
+                codec_id=codec_id,
+                voice=prof.name,
+                ref_wav=prof.ref_wav,
+                text=raw_text,
+                style=prof.style,
+                seed=default_seed,
+                duration_scale=prof.duration_scale,
+            )
+            prev_entry = prev_manifest.get(entry_key)
+            if active_reroll:
+                if entry_key not in active_reroll:
+                    if not allow_mixed_pool and isinstance(prev_entry, dict):
+                        prev_model = prev_entry.get("model")
+                        if isinstance(prev_model, str) and prev_model and prev_model != model_label:
+                            raise RuntimeError(
+                                f"Refusing to mix models during --reroll for {entry_key}: "
+                                f"existing manifest uses {prev_model!r} but current model is {model_label!r} "
+                                f"(pass --allow-mixed-pool to override)"
+                            )
+                    src_wav = reroll_preserved_clip(
+                        prev_entry,
+                        expected_voice=prof.name,
+                        expected_text=raw_text,
+                    )
+                else:
+                    src_wav = None
+            elif reuse_existing:
+                expected_actual_fp: str | None = None
+                if isinstance(prev_entry, dict):
+                    prev_seed = prev_entry.get("seed")
+                    if isinstance(prev_seed, int) and not isinstance(prev_seed, bool):
+                        expected_actual_fp = cache_key(
+                            model_id=model_id,
+                            codec_id=codec_id,
+                            voice=prof.name,
+                            ref_wav=prof.ref_wav,
+                            text=raw_text,
+                            style=prof.style,
+                            seed=prev_seed,
+                            duration_scale=prof.duration_scale,
+                        )
+                src_wav = reusable_clip(prev_entry, base_fp, expected_actual_fp=expected_actual_fp)
+            else:
+                src_wav = None
+
+            if src_wav is not None:
+                shutil.copy2(src_wav, out_wav)
+                cloned = dict(prev_entry)
+                cloned["wav"] = str(out_wav)
+                manifest[entry_key] = cloned
+                done += 1
+                reused += 1
+                continue
+
+            tmp_wav = out_wav.with_suffix(".tmp.wav")
+            passed = False
+            start_seed = (
+                reroll_start_seed(default_seed, prev_entry, seed_offset)
+                if entry_key in active_reroll
+                else default_seed
+            )
+
+            for attempt in range(4):
+                seed = start_seed + attempt
+                dur, f0_med, sample_rate, peak = synthesize_clip_fn(raw_text, prof, seed, tmp_wav)
+                if peak >= MIN_PEAK and f0_med >= MIN_F0_HZ and 0.4 <= dur <= 12.0:
+                    os.replace(tmp_wav, out_wav)
+                    actual_fp = cache_key(
+                        model_id=model_id,
+                        codec_id=codec_id,
+                        voice=prof.name,
+                        ref_wav=prof.ref_wav,
+                        text=raw_text,
+                        style=prof.style,
+                        seed=seed,
+                        duration_scale=prof.duration_scale,
+                    )
+                    manifest[entry_key] = {
+                        "agent": agent,
+                        "event": event,
+                        "variant": v_idx,
+                        "voice": prof.name,
+                        "lang": "ja",
+                        "model": model_label,
+                        "text": raw_text,
+                        "seed": seed,
+                        "fingerprint": actual_fp,
+                        "config_fingerprint": base_fp,
+                        "duration_scale": prof.duration_scale,
+                        "wav": str(out_wav),
+                        "duration_s": round(dur, 2),
+                        "sample_rate": sample_rate,
+                        "f0_med_hz": round(f0_med, 1),
+                        "peak": round(peak, 3),
+                    }
+                    done += 1
+                    print(
+                        f"[OK {done:3d}/{total_target}] {entry_key} ({prof.name}) | {dur:.2f}s | F0={f0_med:.1f}Hz | peak={peak:.3f} | {raw_text}",
+                        flush=True,
+                    )
+                    passed = True
+                    break
+                tmp_wav.unlink(missing_ok=True)
+                print(
+                    f"[RETRY] {entry_key} seed={seed} rejected (F0={f0_med:.1f}Hz, dur={dur:.2f}s, peak={peak:.3f})",
+                    flush=True,
+                )
+            if not passed:
+                raise RuntimeError(f"Failed QA gate for {entry_key} after 4 attempts!")
+    if reused:
+        print(f"[cache] Reused {reused} verified clips + synthesized {done - reused} new clips", flush=True)
+    return manifest
 
 
 def main() -> None:
@@ -183,6 +423,11 @@ def main() -> None:
         type=int,
         default=37,
         help="Positive seed increment applied to --reroll targets (default: 37)",
+    )
+    p.add_argument(
+        "--allow-mixed-pool",
+        action="store_true",
+        help="Allow --reroll to preserve clips generated by a different model label without failing",
     )
     args = p.parse_args()
 
@@ -250,118 +495,45 @@ def main() -> None:
             rt_holder.append(rt_obj)
         return rt_holder[0]
 
+    def _synthesize_clip(raw_text: str, prof: VoiceProfile, seed: int, tmp_wav: Path) -> tuple[float, float, int, float]:
+        rt = _get_runtime()
+        res = rt.synthesize(
+            SamplingRequest(
+                text=raw_text,
+                ref_wav=prof.ref_wav,
+                style_caption=prof.style,
+                duration_scale=prof.duration_scale,
+                seed=seed,
+            )
+        )
+        arr = res.audio.detach().cpu().float().numpy()
+        if arr.ndim == 2:
+            arr = arr.T
+        f0_med, safe_arr, peak = measure_f0_and_normalize(arr, res.sample_rate, librosa, np)
+        dur = safe_arr.shape[0] / res.sample_rate
+        if peak >= MIN_PEAK and f0_med >= MIN_F0_HZ and 0.4 <= dur <= 12.0:
+            sf.write(str(tmp_wav), safe_arr, res.sample_rate)
+        return dur, f0_med, res.sample_rate, peak
+
     model_id = file_fingerprint(ckpt)
     codec_id = file_fingerprint(codec)
 
     def _build_all(gen_dir: Path) -> dict[str, dict]:
-        manifest: dict[str, dict] = {}
-        done = 0
-        reused = 0
-        for (agent, event), phrases in PHRASE_VARIANTS.items():
-            prof = voice_cfg.resolve_voice(agent, requested=args.voice)
-            assert prof is not None
-            base_seed = args.seed if args.seed is not None else prof.seed
-
-            for v_idx, raw_text in enumerate(phrases):
-                entry_key = f"{agent}:{event}#{v_idx}"
-                out_wav = gen_dir / f"{agent}__{event}__v{v_idx:02d}.wav"
-
-                default_seed = base_seed + v_idx * 7
-                fingerprint = cache_key(
-                    model_id=model_id,
-                    codec_id=codec_id,
-                    voice=prof.name,
-                    ref_wav=prof.ref_wav,
-                    text=raw_text,
-                    style=prof.style,
-                    seed=default_seed,
-                    duration_scale=prof.duration_scale,
-                )
-                prev_entry = existing_manifest.get(entry_key)
-                if reroll_keys:
-                    if entry_key not in reroll_keys:
-                        src_wav = reroll_preserved_clip(
-                            prev_entry,
-                            expected_voice=prof.name,
-                            expected_text=raw_text,
-                        )
-                    else:
-                        src_wav = None
-                else:
-                    src_wav = reusable_clip(prev_entry, fingerprint)
-
-                if src_wav is not None:
-                    shutil.copy2(src_wav, out_wav)
-                    cloned = dict(prev_entry)
-                    cloned["wav"] = str(out_wav)
-                    if not cloned.get("fingerprint"):
-                        cloned["fingerprint"] = fingerprint
-                    manifest[entry_key] = cloned
-                    done += 1
-                    reused += 1
-                    continue
-
-                rt = _get_runtime()
-                tmp_wav = out_wav.with_suffix(".tmp.wav")
-                passed = False
-                start_seed = (
-                    reroll_start_seed(default_seed, prev_entry, args.seed_offset)
-                    if entry_key in reroll_keys
-                    else default_seed
-                )
-
-                for attempt in range(4):
-                    seed = start_seed + attempt
-                    res = rt.synthesize(
-                        SamplingRequest(
-                            text=raw_text,
-                            ref_wav=prof.ref_wav,
-                            style_caption=prof.style,
-                            duration_scale=prof.duration_scale,
-                            seed=seed,
-                        )
-                    )
-                    arr = res.audio.detach().cpu().float().numpy()
-                    if arr.ndim == 2:
-                        arr = arr.T
-                    f0_med, safe_arr, peak = measure_f0_and_normalize(arr, res.sample_rate, librosa, np)
-                    dur = safe_arr.shape[0] / res.sample_rate
-                    if peak >= MIN_PEAK and f0_med >= MIN_F0_HZ and 0.4 <= dur <= 12.0:
-                        sf.write(str(tmp_wav), safe_arr, res.sample_rate)
-                        os.replace(tmp_wav, out_wav)
-                        manifest[entry_key] = {
-                            "agent": agent,
-                            "event": event,
-                            "variant": v_idx,
-                            "voice": prof.name,
-                            "lang": "ja",
-                            "model": model_label,
-                            "text": raw_text,
-                            "seed": seed,
-                            "fingerprint": fingerprint,
-                            "duration_scale": prof.duration_scale,
-                            "wav": str(out_wav),
-                            "duration_s": round(dur, 2),
-                            "sample_rate": res.sample_rate,
-                            "f0_med_hz": round(f0_med, 1),
-                            "peak": round(peak, 3),
-                        }
-                        done += 1
-                        print(
-                            f"[OK {done:3d}/{total_target}] {entry_key} ({prof.name}) | {dur:.2f}s | F0={f0_med:.1f}Hz | peak={peak:.3f} | {raw_text}",
-                            flush=True,
-                        )
-                        passed = True
-                        break
-                    print(
-                        f"[RETRY] {entry_key} seed={seed} rejected (F0={f0_med:.1f}Hz, dur={dur:.2f}s, peak={peak:.3f})",
-                        flush=True,
-                    )
-                if not passed:
-                    raise RuntimeError(f"Failed QA gate for {entry_key} after 4 attempts!")
-        if reused:
-            print(f"[cache] Reused {reused} verified clips + synthesized {done - reused} new clips", flush=True)
-        return manifest
+        return build_generation_manifest(
+            gen_dir,
+            voice_cfg=voice_cfg,
+            model_id=model_id,
+            codec_id=codec_id,
+            model_label=model_label,
+            synthesize_clip_fn=_synthesize_clip,
+            voice_override=args.voice,
+            seed_override=args.seed,
+            existing_manifest=existing_manifest,
+            reuse_existing=args.reuse_existing,
+            reroll_keys=reroll_keys,
+            seed_offset=args.seed_offset,
+            allow_mixed_pool=args.allow_mixed_pool,
+        )
 
     manifest_path = publish_generation(cache_dir, _build_all)
     print(f"[cache] ALL {total_target} JAPANESE CLIPS GENERATED & VERIFIED -> {manifest_path}", flush=True)
