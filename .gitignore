@@ -5,6 +5,7 @@ __pycache__/
 local.mk
 .env.local
 PROJECT_MEMORY.md
+plans/
 voices.json
 cache/
 logs/
