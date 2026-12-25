@@ -962,6 +962,33 @@ def main() -> None:
             for a, b in zip(pool_plays, pool_plays[1:]):
                 assert a["wav"] != b["wav"], f"Consecutive variant repeated: {a['wav']}"
 
+            # 3.5b Non-interpolated project/tool on needs_input stays on static cache_pool (0 GPU wakeups)
+            reqs_before_nogpu = len(mock_tts.requests)
+            assert send_uds(
+                sock,
+                {
+                    "agent": "claude",
+                    "event": "needs_input",
+                    "project": "ignored-proj",
+                    "tool": "AskUserQuestion",
+                    "session": "ctx-no-gpu",
+                    "sim_route": "airpods_ok",
+                    "dry_run": True,
+                },
+            )["status"] == "enqueued"
+            nogpu_rows = wait_for_log(
+                log_path,
+                lambda rs: any(
+                    r.get("session") == "ctx-no-gpu"
+                    and r.get("action") == "dry_run_play"
+                    and r.get("source") == "cache_pool"
+                    for r in rs
+                ),
+                desc="ctx-no-gpu static cache_pool play",
+            )
+            assert any(r.get("session") == "ctx-no-gpu" and r.get("source") == "cache_pool" for r in nogpu_rows)
+            assert len(mock_tts.requests) == reqs_before_nogpu, "Unused project/tool on needs_input must NOT wake runtime TTS!"
+
             # 3.6 Dedup isolation + distinct tools in same session do NOT mask each other
             assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
             assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "tool": "Bash", "session": "iso1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
@@ -998,7 +1025,7 @@ def main() -> None:
 
             # 3.9 Runtime low-F0 rejected by daemon gate -> fallback to cache
             mock_tts.mode = "low_f0"
-            assert send_uds(sock, {"agent": "claude", "event": "error", "project": "demo", "session": "low1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "project": "demo", "session": "low1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
             wait_for_log(
                 log_path,
                 lambda rs: any(r.get("action") == "tts_rejected_gate" for r in rs)
@@ -1133,13 +1160,18 @@ def main() -> None:
             # 3.12a0 Claude fires PreToolUse + PermissionRequest for one question, then a tool-less Notification ~6 s later.
             ask_pre = ({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}, "needs_input")
             ask_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion"}, "permission_prompt")
+            plan_pre = ({"hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}, "needs_input")
+            plan_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode"}, "permission_prompt")
             ask_note = ({"hook_event_name": "Notification", "notification_type": "permission_prompt"}, None)
             bash_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}, "permission_prompt")
+            edit_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "Edit"}, "permission_prompt")
             for sid, steps, explicit, expected in (
                 ("q-flags", (ask_pre, ask_perm, ask_note), True, ["needs_input"]),
                 ("q-mapped", (ask_pre, ask_perm, ask_note), False, ["needs_input"]),
                 ("q-reversed", (ask_perm, ask_pre, ask_note), True, ["needs_input"]),
                 ("q-after-perm", (bash_perm, ask_pre, ask_perm), True, ["permission_prompt", "needs_input"]),
+                ("q-plan-then-bash", (plan_pre, plan_perm, bash_perm, ask_note), True, ["needs_input", "permission_prompt"]),
+                ("q-bash-edit-default", (bash_perm, edit_perm, bash_perm, ask_note), True, ["permission_prompt", "permission_prompt"]),
             ):
                 for step_payload, step_event in steps:
                     subprocess.run(
@@ -1148,11 +1180,30 @@ def main() -> None:
                     )
                 q_rows = wait_for_log(
                     log_path,
-                    lambda rs: sum(r.get("session") == sid and r.get("action") in ("dry_run_play", "dedup_dropped") for r in rs) == len(steps),
+                    lambda rs, s=sid, n=len(steps): sum(r.get("session") == s and r.get("action") in ("dry_run_play", "dedup_dropped") for r in rs) == n,
                     desc=f"question alerts settle ({sid})",
                 )
                 q_played = sorted(r["ev"] for r in q_rows if r.get("session") == sid and r.get("action") == "dry_run_play")
                 assert q_played == sorted(expected), f"{sid}: expected {expected}, played {q_played}"
+
+            # Asymmetric --include-context on PermissionRequest(AskUserQuestion) vs plain PreToolUse: 1 alert, 0 TTS calls
+            tts_reqs_before_asym = len(mock_tts.requests)
+            for step_payload, extra_flags in (
+                (ask_pre[0], ["--event", "needs_input"]),
+                (ask_perm[0], ["--event", "permission_prompt", "--include-context"]),
+            ):
+                subprocess.run(
+                    [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
+                    input=json.dumps({"session_id": "q-asym-ctx", **step_payload}).encode(), check=True,
+                )
+            asym_rows = wait_for_log(
+                log_path,
+                lambda rs: sum(r.get("session") == "q-asym-ctx" and r.get("action") in ("dry_run_play", "dedup_dropped") for r in rs) == 2,
+                desc="asymmetric --include-context question dedup",
+            )
+            asym_played = [r["ev"] for r in asym_rows if r.get("session") == "q-asym-ctx" and r.get("action") == "dry_run_play"]
+            assert asym_played == ["needs_input"], f"q-asym-ctx: expected ['needs_input'], played {asym_played}"
+            assert len(mock_tts.requests) == tts_reqs_before_asym, "Asymmetric --include-context AskUserQuestion must NOT wake runtime TTS!"
 
             # 3.12a VOICE_NOTIFY_SUMMARY=1 mutes only what the summary mod announces itself.
             summary_env = {**os.environ, "VOICE_NOTIFY_SUMMARY": "1"}
@@ -1370,7 +1421,7 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
 
             # 3.15 Crashed / missing tts.sock gracefully falls back to cache
             mock_tts.close()
-            assert send_uds(sock, {"agent": "claude", "event": "needs_input", "project": "offline", "session": "notts-1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "project": "offline", "session": "notts-1", "sim_route": "airpods_ok", "dry_run": True})["status"] == "enqueued"
             wait_for_log(
                 log_path,
                 lambda rs: any(r.get("session") == "notts-1" and r.get("action") == "dry_run_play" and r.get("source") == "cache" for r in rs),

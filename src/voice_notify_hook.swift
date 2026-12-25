@@ -339,6 +339,7 @@ var eventName: String? = eventOverride
 var sessionID = "default"
 var projectName: String? = projectOverride
 var toolName: String? = nil
+var dedupToolName: String? = nil
 var isQuestion = false
 
 // Read stdin only if non-TTY (bounded by <= 40 ms slice inside the unified 80 ms processDeadline).
@@ -382,6 +383,26 @@ if isatty(STDIN_FILENO) == 0 {
             isQuestion = true
         }
 
+        let rawToolName: String? = {
+            if let tn = json["tool_name"] as? String, !tn.isEmpty {
+                return tn
+            }
+            if let tc = json["toolCall"] as? [String: Any], let tn = tc["name"] as? String, !tn.isEmpty {
+                return tn
+            }
+            return nil
+        }()
+
+        if isQuestion {
+            dedupToolName = nil
+            toolName = nil
+        } else if let rawTool = rawToolName {
+            dedupToolName = rawTool
+            if includeContext {
+                toolName = rawTool
+            }
+        }
+
         if includeContext {
             if projectName == nil {
                 if let cwd = json["cwd"] as? String, !cwd.isEmpty {
@@ -389,11 +410,6 @@ if isatty(STDIN_FILENO) == 0 {
                 } else if let ws = json["workspacePaths"] as? [String], let first = ws.first, !first.isEmpty {
                     projectName = basename(first)
                 }
-            }
-            if let tn = json["tool_name"] as? String, !tn.isEmpty {
-                toolName = tn
-            } else if let tc = json["toolCall"] as? [String: Any], let tn = tc["name"] as? String, !tn.isEmpty {
-                toolName = tn
             }
         }
     }
@@ -410,6 +426,7 @@ if let sr = simRoute { payload["sim_route"] = sr }
 if let srp = simRoutePost { payload["sim_route_post"] = srp }
 if let proj = projectName, !proj.isEmpty { payload["project"] = String(proj.prefix(40)) }
 if let tn = toolName, !tn.isEmpty { payload["tool"] = String(tn.prefix(40)) }
+if let dt = dedupToolName, !dt.isEmpty { payload["dedup_tool"] = String(dt.prefix(40)) }
 if let tx = textOverride, !tx.isEmpty { payload["text"] = String(tx.prefix(120)) }
 
 guard let body = try? JSONSerialization.data(withJSONObject: payload),

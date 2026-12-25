@@ -891,14 +891,16 @@ final class VoiceNotifyDaemon {
         // Monotonic clock for dedup & TTL; commit dedup ONLY after enqueue succeeds!
         let now = monotonicNow()
         let prio = eventPriority(event)
-        let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(tool ?? "")|\(text ?? "")"
+        let dedupTool = (json["dedup_tool"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            ?? tool.flatMap { $0.isEmpty ? nil : $0 }
+        let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(dedupTool ?? "")|\(text ?? "")"
         // Claude follows PermissionRequest (has tool_name) with a Notification that has none. Remember a
         // tool-less key too, so that follow-up counts as a duplicate while distinct tools stay separate.
         let isPermission = event == "permission_prompt" || event == "permission_request"
         // A question is followed by the same Notification, so it records the key too, but is never matched against it.
         let isQuestion = event == "needs_input" && (json["question"] as? Bool) ?? false
         let genericKey: String? = (isPermission && (text ?? "").isEmpty) || isQuestion ? "\(agent)|\(session)|permission" : nil
-        let lookupKey = isPermission && (tool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
+        let lookupKey = isPermission && (dedupTool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
         let window = dedupWindow(for: event)
 
         cond.lock()
@@ -1173,7 +1175,10 @@ final class VoiceNotifyDaemon {
             var cacheHit = true
             var synthMs = 0.0
 
-            let hasDynamicContext = !(item.project ?? "").isEmpty || !(item.tool ?? "").isEmpty || !(item.text ?? "").isEmpty
+            let hasCustomText = !(item.text ?? "").isEmpty
+            let hasStopProject = item.event == "stop" && !(item.project ?? "").isEmpty
+            let hasPermTool = (item.event == "permission_prompt" || item.event == "permission_request") && !(item.tool ?? "").isEmpty
+            let hasDynamicContext = hasCustomText || hasStopProject || hasPermTool
             if !hasDynamicContext, let exactClip = resolveExactClip(agent: item.agent, event: item.event), exactClip.f0_med_hz >= minF0Hz {
                 wavPath = exactClip.wav
                 voiceName = exactClip.voice
