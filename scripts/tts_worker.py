@@ -13,10 +13,12 @@ Strict contract:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import dataclass
 import fcntl
 import gc
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -97,12 +99,18 @@ def default_codec_path(base_dir: Path | None = None) -> str:
     return str(root / "models" / "Semantic-DACVAE-Japanese-32dim" / "weights.pth")
 
 
+def is_mlx_model_dir(path_str: str) -> bool:
+    return bool(path_str) and not path_str.endswith((".safetensors", ".pth", ".pt")) and os.path.isdir(path_str)
+
+
 def resolve_model_path(requested: str, base_dir: Path | None = None) -> str:
     if requested and requested != "auto":
         return os.path.expanduser(requested)
     cands = default_model_candidates(base_dir)
     for cand in cands:
-        if os.path.isfile(cand):
+        if os.path.isfile(cand) or (
+            os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "model.safetensors"))
+        ):
             return cand
     return cands[0]
 
@@ -659,7 +667,7 @@ def _read_jsonl_frame(conn: socket.socket, max_bytes: int, deadline: float) -> t
         except OSError:
             return None, "io_error"
         if not chunk:
-            return None, "incomplete_frame"
+            return (None, "eof_empty") if len(buf) == 0 else (None, "incomplete_frame")
 
         nl_pos = chunk.find(b"\n")
         if nl_pos != -1:
@@ -748,16 +756,15 @@ class TTSWorker:
         self.lock_path = base_dir / ".tts-worker.lock"
         self.cache_dir = base_dir / "cache" / "runtime"
         self.meta_path = self.cache_dir / "index.json"
-        self.is_mlx = os.path.isdir(model_path)
-        if self.is_mlx:
-            # MLX conversions ship their own codec next to the weights.
-            codec_path = os.path.join(model_path, "dacvae", "model.safetensors")
-            model_path = os.path.join(model_path, "model.safetensors")
+        self._raw_model_arg = model_path
+        self._raw_codec_arg = codec_path
+        self.is_mlx = False
         self.model_path = model_path
-        self.model_id = file_fingerprint(model_path)
-        self.model_label = Path(model_path).parent.name + "/" + Path(model_path).name
+        self.model_id = ""
+        self.model_label = ""
         self.codec_path = codec_path
-        self.codec_id = file_fingerprint(codec_path)
+        self.codec_id = ""
+        self._refresh_model_layout()
         self.idle_unload_sec = idle_unload_sec
         self.preload = preload
         self.seed = seed
@@ -791,6 +798,23 @@ class TTSWorker:
         # (direct unit tests pass init_storage=True).
         if init_storage:
             self._init_storage_and_preload()
+
+    def _refresh_model_layout(self) -> None:
+        """Resolve MLX directory vs PyTorch checkpoint layout and refresh weight fingerprints."""
+        is_mlx = is_mlx_model_dir(self._raw_model_arg)
+        if is_mlx:
+            # MLX conversions ship their own codec next to the weights.
+            resolved_model = os.path.join(self._raw_model_arg, "model.safetensors")
+            resolved_codec = os.path.join(self._raw_model_arg, "dacvae", "model.safetensors")
+        else:
+            resolved_model = self._raw_model_arg
+            resolved_codec = self._raw_codec_arg
+        self.is_mlx = is_mlx
+        self.model_path = resolved_model
+        self.codec_path = resolved_codec
+        self.model_label = Path(resolved_model).parent.name + "/" + Path(resolved_model).name
+        self.model_id = file_fingerprint(resolved_model)
+        self.codec_id = file_fingerprint(resolved_codec)
 
     def _init_storage_and_preload(self) -> None:
         if self._storage_initialized:
@@ -846,7 +870,7 @@ class TTSWorker:
                     continue
                 if item.is_symlink() or not item.is_file():
                     continue
-                if item.name.endswith(".tmp.wav"):
+                if item.name.endswith(".tmp.wav") or (item.name.startswith("ref-") and item.name.endswith(".tmp")):
                     try:
                         item.unlink(missing_ok=True)
                     except OSError:
@@ -896,8 +920,16 @@ class TTSWorker:
 
     def _synth_problems(self) -> list[str]:
         """Cheap readiness check (no heavy imports, no model load) reported by ping."""
+        self._refresh_model_layout()
         modules = MLX_SYNTH_MODULES if self.is_mlx else SYNTH_MODULES
         problems = [f"missing_module:{m}" for m in modules if importlib.util.find_spec(m) is None]
+        if self.is_mlx and "missing_module:mlx_audio" not in problems:
+            try:
+                ver = importlib.metadata.version("mlx-audio")
+            except importlib.metadata.PackageNotFoundError:
+                ver = None
+            if ver is not None and ver != "0.6.13":
+                problems.append(f"unverified_mlx_audio_version:{ver}")
         if not os.path.isfile(self.model_path):
             problems.append("missing_model")
         if os.path.isabs(self.codec_path) and not os.path.isfile(self.codec_path):
@@ -934,9 +966,8 @@ class TTSWorker:
     def _ensure_runtime(self) -> float:
         if self._rt is not None:
             return 0.0
+        self._refresh_model_layout()
         self._ensure_imports()
-        self.model_id = file_fingerprint(self.model_path)
-        self.codec_id = file_fingerprint(self.codec_path)
 
         t0 = time.perf_counter()
         if self.is_mlx:
@@ -987,6 +1018,8 @@ class TTSWorker:
             ensure_max=cfg.sampler.ref_ensure_max,
         )
         arr = self._np.array(latent.astype(mx.float32))
+        del latent
+        mx.clear_cache()
         ensure_volume_mounted(self.cache_dir)
         if path.is_symlink() or tmp.is_symlink():
             raise RuntimeError(f"Refusing to overwrite symlinked reference latent: {path}")
@@ -1000,7 +1033,7 @@ class TTSWorker:
     def _infer(self, *, text: str, ref_wav: str, style: str, duration_scale: float, seed: int) -> tuple[Any, int]:
         """Run one synthesis on the loaded backend and return (samples-first float32 array, sample_rate)."""
         if self.is_mlx:
-            res = next(
+            chunks = list(
                 self._rt.generate(
                     text,
                     ref_latent=self._mlx_ref_latent(ref_wav),
@@ -1009,7 +1042,16 @@ class TTSWorker:
                     seed=seed,
                 )
             )
-            return self._np.array(res.audio, dtype=self._np.float32), int(res.sample_rate)
+            if not chunks:
+                raise RuntimeError("empty_mlx_audio")
+            if len(chunks) == 1:
+                arr = self._np.asarray(chunks[0].audio, dtype=self._np.float32)
+            else:
+                arr = self._np.concatenate(
+                    [self._np.array(c.audio, dtype=self._np.float32) for c in chunks],
+                    axis=0,
+                )
+            return arr, int(chunks[0].sample_rate)
 
         from irodori_tts.inference_runtime import SamplingRequest
 
@@ -1036,6 +1078,7 @@ class TTSWorker:
         if self.is_mlx:
             import mlx.core as mx
 
+            mx.synchronize()
             mx.clear_cache()
         if self._torch is not None and self._torch.backends.mps.is_available():
             self._torch.mps.empty_cache()
@@ -1177,6 +1220,7 @@ class TTSWorker:
             variant_index=var_idx,
         )
 
+        self._refresh_model_layout()
         key = cache_key(
             model_id=self.model_id,
             codec_id=self.codec_id,
@@ -1221,6 +1265,8 @@ class TTSWorker:
 
         try:
             with self._infer_lock:
+                if not self._running:
+                    return {"status": "error", "error": "shutting_down"}
                 if deadline is not None and time.monotonic() >= deadline:
                     return {"status": "error", "error": "deadline_exceeded"}
                 if conn is not None and _is_peer_disconnected(conn):
@@ -1244,6 +1290,10 @@ class TTSWorker:
                 t_start = time.perf_counter()
                 try:
                     self._ensure_runtime()
+                    if not self._running:
+                        return {"status": "error", "error": "shutting_down"}
+                    if conn is not None and _is_peer_disconnected(conn):
+                        return {"status": "error", "error": "client_disconnected"}
                     key = cache_key(
                         model_id=self.model_id,
                         codec_id=self.codec_id,
@@ -1263,8 +1313,12 @@ class TTSWorker:
 
                     last_reason = "no_attempt"
                     for attempt in range(3):
+                        if not self._running:
+                            return {"status": "error", "error": "shutting_down"}
                         if deadline is not None and time.monotonic() >= deadline:
                             return {"status": "error", "error": "deadline_exceeded"}
+                        if conn is not None and _is_peer_disconnected(conn):
+                            return {"status": "error", "error": "client_disconnected"}
                         cur_seed = seed + attempt
                         arr, sample_rate = self._infer(
                             text=text,
@@ -1273,7 +1327,8 @@ class TTSWorker:
                             duration_scale=duration_scale,
                             seed=cur_seed,
                         )
-                        dur = float(arr.shape[0]) / float(sample_rate)
+                        n_samples = arr.shape[0] if hasattr(arr, "shape") else len(arr)
+                        dur = float(n_samples) / float(sample_rate)
                         f0_med, safe_arr, peak = measure_f0_and_normalize(
                             arr, sample_rate, self._librosa, self._np
                         )
@@ -1337,6 +1392,8 @@ class TTSWorker:
             with conn:
                 deadline = time.monotonic() + REQ_DEADLINE_SEC
                 raw, frame_err = _read_jsonl_frame(conn, MAX_REQ_BYTES, deadline)
+                if frame_err == "eof_empty":
+                    return
                 if frame_err is not None:
                     _send_all_with_deadline(
                         conn,
@@ -1444,6 +1501,7 @@ class TTSWorker:
         self._acquire_instance_lock()
 
         srv: socket.socket | None = None
+        executor: concurrent.futures.ThreadPoolExecutor | None = None
         try:
             self._init_storage_and_preload()
             _safe_unlink_socket(self.sock_path)
@@ -1458,6 +1516,10 @@ class TTSWorker:
             self._bound_sock_id = (st.st_dev, st.st_ino)
             srv.listen(16)
             srv.settimeout(1.0)
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=MAX_CONCURRENT_CONNS,
+                thread_name_prefix="tts-conn",
+            )
 
             def _stop(_sig, _frame):
                 self._running = False
@@ -1494,14 +1556,20 @@ class TTSWorker:
                     finally:
                         conn.close()
                     continue
-                t = threading.Thread(target=self.handle_conn, args=(conn,), daemon=True)
-                t.start()
+                try:
+                    executor.submit(self.handle_conn, conn)
+                except RuntimeError:
+                    self._conn_sem.release()
+                    conn.close()
         finally:
+            self._running = False
             if srv is not None:
                 srv.close()
             if self._bound_sock_id is not None:
                 _safe_unlink_socket(self.sock_path, expected_id=self._bound_sock_id)
                 self._bound_sock_id = None
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
             with self._state_lock:
                 if self._dirty_hits > 0:
                     try:

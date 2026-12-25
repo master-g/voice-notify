@@ -570,13 +570,128 @@ def check_worker_and_generator_unit() -> None:
         w = make_mlx_worker()
         assert w.model_id != old_model_id
 
-        # Encoded reference is keyed by reference + codec content and survives startup reconciliation
+        # Encoded reference is keyed by reference + codec content and survives startup reconciliation, while ref-*.tmp is cleaned
         lat = w._ref_latent_path(str(mlx_ref))
         assert lat.parent == w.cache_dir and lat.suffix == ".npy"
         lat.write_bytes(b"LATENT")
+        stale_ref_tmp = w.cache_dir / "ref-stale.tmp"
+        stale_ref_tmp.write_bytes(b"STALE")
         assert make_mlx_worker()._ref_latent_path(str(mlx_ref)) == lat and lat.exists()
+        assert not stale_ref_tmp.exists(), "Stale ref-*.tmp should be cleaned on startup"
         mlx_ref.write_bytes(b"RIFF-changed")
         assert w._ref_latent_path(str(mlx_ref)) != lat
+
+        # resolve_model_path("auto") accepts an MLX model directory in VOICE_NOTIFY_MODEL
+        prev_model_env = os.environ.get("VOICE_NOTIFY_MODEL")
+        os.environ["VOICE_NOTIFY_MODEL"] = str(mlx_dir)
+        try:
+            assert worker_mod.resolve_model_path("auto", base_dir=base) == str(mlx_dir)
+        finally:
+            if prev_model_env is None:
+                os.environ.pop("VOICE_NOTIFY_MODEL", None)
+            else:
+                os.environ["VOICE_NOTIFY_MODEL"] = prev_model_env
+
+    # Stdlib-only stubbed TTSWorker cache-miss QA retry, disk cache hit, unload op, and post-load disconnect abort
+    with tempfile.TemporaryDirectory(prefix="vn-synthstub-") as td:
+        base = Path(td)
+        fake_ref = base / "ref.wav"
+        fake_ref.write_bytes(b"RIFF-REF")
+        (base / "voices.json").write_text(
+            json.dumps(
+                {
+                    "default_voice": "default",
+                    "voice_by_agent": {"claude": "default"},
+                    "voices": {
+                        "default": {
+                            "ref_wav": str(fake_ref),
+                            "style": worker_mod.DEFAULT_STYLE_CAPTION,
+                            "duration_scale": 1.1,
+                            "seed": 101,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        w = worker_mod.TTSWorker(
+            base_dir=base,
+            sock_path=base / "tts.sock",
+            model_path="/nonexistent/model.safetensors",
+            codec_path="/nonexistent/weights.pth",
+            idle_unload_sec=60.0,
+            preload=False,
+            init_storage=True,
+        )
+
+        class _StubSF:
+            @staticmethod
+            def write(path: str, _arr, _sr: int) -> None:
+                Path(path).write_bytes(b"RIFF-STUB")
+
+        infer_seeds: list[int] = []
+        w._sf = _StubSF()
+        w._librosa = object()
+        w._np = object()
+        w._ensure_runtime = lambda: 0.0
+
+        def _stub_infer(*, text: str, ref_wav: str, style: str, duration_scale: float, seed: int):
+            infer_seeds.append(seed)
+            return [0.2] * 24000, 24000
+
+        w._infer = _stub_infer
+        orig_measure = worker_mod.measure_f0_and_normalize
+        try:
+            def _stub_measure(_arr, _sr, _librosa, _np):
+                if len(infer_seeds) == 1:
+                    return 120.0, [0.2] * 24000, 0.4  # attempt 0 fails F0 gate
+                return 350.0, [0.2] * 24000, 0.4
+
+            worker_mod.measure_f0_and_normalize = _stub_measure
+            res1 = w.synthesize({"agent": "claude", "event": "stop", "text": "スタブ合成テスト。"})
+            assert res1["status"] == "ok" and res1["cache_hit"] is False, res1
+            assert infer_seeds == [101, 102], infer_seeds
+            out_wav = Path(res1["wav"])
+            assert out_wav.is_file() and out_wav.parent == w.cache_dir
+            assert (os.stat(out_wav).st_mode & 0o777) == 0o600
+            idx_data = json.loads((w.cache_dir / "index.json").read_text("utf-8"))
+            assert out_wav.stem in idx_data
+
+            # Identical second synthesize hits disk cache without calling _infer again
+            res2 = w.synthesize({"agent": "claude", "event": "stop", "text": "スタブ合成テスト。"})
+            assert res2["status"] == "ok" and res2["cache_hit"] is True and infer_seeds == [101, 102], res2
+
+            # op == "unload" invokes _unload_runtime via handle_conn
+            unloaded: list[bool] = []
+            w._unload_runtime = lambda: unloaded.append(True)
+            c_u, s_u = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                c_u.sendall(b'{"op":"unload"}\n')
+                w._conn_sem.acquire()
+                w.handle_conn(s_u)
+                u_resp = json.loads(c_u.recv(4096).decode("utf-8"))
+                assert u_resp == {"status": "ok", "loaded": False} and unloaded == [True], (u_resp, unloaded)
+            finally:
+                c_u.close()
+
+            # Client disconnect during _ensure_runtime() aborts before calling _infer()
+            c_d, s_d = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                infer_seeds.clear()
+
+                def _ensure_then_disconnect() -> float:
+                    c_d.close()
+                    return 0.0
+
+                w._ensure_runtime = _ensure_then_disconnect
+                res_d = w.synthesize({"agent": "claude", "event": "stop", "text": "切断テスト。"}, conn=s_d)
+                assert res_d == {"status": "error", "error": "client_disconnected"}, res_d
+                assert infer_seeds == [], f"Disconnected client should not run _infer: {infer_seeds}"
+            finally:
+                c_d.close()
+                s_d.close()
+        finally:
+            worker_mod.measure_f0_and_normalize = orig_measure
 
     # Immutable generation publish leaves previous manifest & WAVs completely intact on mid-batch failure
     with tempfile.TemporaryDirectory(prefix="vn-m7-") as td:
@@ -892,7 +1007,13 @@ def check_real_tts_worker_ipc() -> None:
             assert pong["synth_ready"] is False, pong
             assert {"missing_model", "missing_codec", "missing_ref_wav:default"} <= set(pong["synth_problems"]), pong
 
-            # Fragmented JSONL frame succeeds; incomplete/oversized rejected
+            # 0-byte connect+close (self-probe) closes quietly without disrupting subsequent pings
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe_cli:
+                probe_cli.settimeout(1.0)
+                probe_cli.connect(str(sock))
+            assert send_uds(str(sock), {"op": "ping"})["status"] == "ok"
+
+            # Fragmented JSONL frame succeeds; non-empty incomplete/oversized still rejected
             frag_raw = send_uds_raw(str(sock), b'{"op": "ping"}\n', chunk_size=3, delay=0.01)
             assert json.loads(frag_raw.decode("utf-8"))["status"] == "ok"
             inc_raw = send_uds_raw(str(sock), b'{"op":"ping"}')
