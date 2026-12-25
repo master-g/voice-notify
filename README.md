@@ -65,8 +65,8 @@ voice-notifyd (Swift, ProcessType=Interactive, single-instance flock)
 
 - **macOS on Apple Silicon** with Xcode Command Line Tools (`swiftc`).
 - **Python 3.10+** (standard library is enough for `make test` and `scripts/check_sockets.py`).
-- **For TTS synthesis (`make cache` / `tts_worker.py`)**: A dedicated Python virtualenv with [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS), PyTorch (MPS), `librosa`, `soundfile`, `torchaudio`, plus local weights for [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) and [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (plus any Hugging Face tokenizer/config files cached under `HF_HOME`, since `tts_worker.py` defaults to `HF_HUB_OFFLINE=1`).
-- **Optional, lighter runtime worker**: a second virtualenv with `mlx-audio==0.6.13`, `librosa`, and `soundfile`, plus a local copy of [mlx-community/Irodori-TTS-v5-Small-MF-8bit](https://huggingface.co/mlx-community/Irodori-TTS-v5-Small-MF-8bit). See [MLX runtime worker](#optional-mlx-runtime-worker).
+- **For TTS synthesis (`make cache` / `tts_worker.py`)**: A dedicated Python virtualenv with [Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS), PyTorch (MPS), `librosa`, `soundfile`, `torchaudio`, plus local weights for [Aratako/Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) (non-distilled RF 24-step for offline static-pool generation; see [docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md)) or [Aratako/Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF) (low-latency local MPS runtime synthesis), together with [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim) (plus any Hugging Face tokenizer/config files cached under `HF_HOME`, since `tts_worker.py` defaults to `HF_HUB_OFFLINE=1`).
+- **Optional, lighter runtime worker**: a second virtualenv with `mlx-audio==0.6.13`, `librosa`, and `soundfile`, plus a local copy of [mlx-community/Irodori-TTS-v5-Small-MF-8bit](https://huggingface.co/mlx-community/Irodori-TTS-v5-Small-MF-8bit) for low-latency local MLX runtime synthesis. See [MLX runtime worker](#optional-mlx-runtime-worker).
 
 ### 1. Build & Run Self-Tests (No GPU or Audio Required)
 
@@ -91,14 +91,18 @@ Optional local overrides (gitignored): create `local.mk` in the repo root (recom
 ```makefile
 BASE_DIR := /Volumes/MySSD/voice-notify
 VENV_PY := /path/to/Irodori-TTS/.venv/bin/python
-TTS_MODEL := /path/to/Irodori-TTS-v5-Small-MF/model.safetensors
+# Offline static-pool generation targets non-distilled Irodori-TTS-v5-Small (RF 24-step);
+# see docs/research/voice-cloning-eval.md. Point WORKER_MODEL at Irodori-TTS-v5-Small-MF
+# (or an MLX directory below) for low-latency local runtime synthesis.
+TTS_MODEL := /path/to/Irodori-TTS-v5-Small/model.safetensors
 TTS_CODEC := /path/to/Semantic-DACVAE-Japanese-32dim/weights.pth
+WORKER_MODEL := /path/to/Irodori-TTS-v5-Small-MF/model.safetensors
 HF_HOME := /path/to/hf-cache
 ```
 
 #### Optional: MLX runtime worker
 
-`make cache` always uses `VENV_PY` + `TTS_MODEL` (PyTorch). The runtime worker can use a different model: when its model path is a *directory*, `tts_worker.py` loads it with `mlx-audio` instead of PyTorch.
+`make cache` always uses `VENV_PY` + `TTS_MODEL` (PyTorch; non-distilled `Irodori-TTS-v5-Small` RF 24-step is recommended for offline static-pool generation). The runtime worker uses `WORKER_VENV_PY` + `WORKER_MODEL` (`Irodori-TTS-v5-Small-MF` on MPS, or a *directory* containing `mlx-community/Irodori-TTS-v5-Small-MF-8bit` which `tts_worker.py` loads with `mlx-audio` instead of PyTorch).
 
 ```makefile
 WORKER_VENV_PY := /path/to/mlx-venv/bin/python
@@ -366,11 +370,22 @@ Add first-class support for the `[AGENT_NAME]` coding harness to `voice-notify`:
 
 ## Local Data & Privacy
 
-All runtime files stay strictly on your machine under `<base_dir>`:
+All runtime files stay strictly on your machine, primarily under `<base_dir>` plus a small set of macOS host config and log paths:
 
 - `<base_dir>/logs/daemon.jsonl` (rotated at 5 MB): records event names, session IDs, audio output/input device names, route reasons, and playback status.
 - `<base_dir>/cache/runtime/index.json` (`0600`) & `*.wav` (`0600`, inside `0700` dir, bounded to 250 items): caches dynamic TTS clips keyed by a 24-hex SHA-256 hash of `(model fingerprint, codec fingerprint, voice, ref WAV fingerprint, text, style, seed, duration_scale)`. Note that `index.json` stores the synthesized phrase text locally for debugging/bookkeeping; by default, `voice-notify-hook` does **not** send project/tool context unless `--include-context`, `--project`, or `--text` is explicitly passed.
-- **Cleanup & sharing**: To wipe runtime history, delete `<base_dir>/cache/runtime/` and `<base_dir>/logs/`. Always redact session IDs, device names, and custom text before attaching logs to public issue reports.
+- **Host files outside `<base_dir>`**:
+  - `~/Library/Logs/voice-notify.log` and `~/Library/Logs/voice-notify-tts.log`: stdout/stderr logs captured by `launchd` for the two LaunchAgents.
+  - `~/.config/voice-notify/base_dir`: plain-text pointer to `<base_dir>` written by `make install-agent` for hook clients.
+  - `~/.config/voice-notify/kana.json` (optional): user-defined katakana pronunciation overrides for project names (used by `integrations/claude-voice-summary`).
+- **Cleanup & sharing**: To wipe runtime history and LaunchAgent logs, delete `<base_dir>/cache/runtime/`, `<base_dir>/logs/`, and the `launchd` logs:
+
+```bash
+rm -rf "<base_dir>/cache/runtime" "<base_dir>/logs" \
+  ~/Library/Logs/voice-notify.log ~/Library/Logs/voice-notify-tts.log
+```
+
+Always redact session IDs, device names, and custom text before attaching logs to public issue reports.
 
 ---
 

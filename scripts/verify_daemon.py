@@ -279,11 +279,21 @@ def check_worker_and_generator_unit() -> None:
             except ValueError:
                 pass
 
-    # MEDIUM-02: plistlib template renderer safely handles '&' and spaces in paths
+    # MEDIUM-02: plistlib template renderer safely handles '&' and spaces in paths, single-pass substitution, and placeholder checks
     render_mod = load_module("render_plist", RENDER_PLIST_PY)
+    matched_keys: set[str] = set()
+    assert render_mod.substitute({"k": "__A__ and __B__"}, {"__A__": "__B__", "__B__": "expanded"}, matched_keys) == {
+        "k": "__B__ and expanded"
+    }
+    assert matched_keys == {"__A__", "__B__"}, matched_keys
+    try:
+        render_mod.substitute({"k": "v"}, {})
+        raise AssertionError("Empty placeholder mapping should raise ValueError")
+    except ValueError:
+        pass
     with tempfile.TemporaryDirectory(prefix="vn-plist-") as td:
         out_plist = Path(td) / "test.plist"
-        special_base = "/tmp/a & b/voice notify"
+        special_base = "/tmp/a & b/__HOME__/voice notify"
         render_mod.render_plist(
             REPO / "config" / "com.local.voice-notify.plist.template",
             out_plist,
@@ -292,6 +302,22 @@ def check_worker_and_generator_unit() -> None:
         subprocess.check_call(["plutil", "-lint", str(out_plist)], stdout=subprocess.DEVNULL)
         loaded_plist = plistlib.loads(out_plist.read_bytes())
         assert loaded_plist["ProgramArguments"][2] == special_base, loaded_plist
+
+        unreplaced_tpl = Path(td) / "unreplaced.plist"
+        unreplaced_tpl.write_bytes(plistlib.dumps({"Label": "__PREFIX__", "Extra": "__MISSING_TOKEN__"}))
+        try:
+            render_mod.render_plist(unreplaced_tpl, Path(td) / "out_unreplaced.plist", {"__PREFIX__": "/opt/bin"})
+            raise AssertionError("Unreplaced placeholder should raise ValueError")
+        except ValueError:
+            pass
+
+        unused_tpl = Path(td) / "unused.plist"
+        unused_tpl.write_bytes(plistlib.dumps({"Label": "__PREFIX__"}))
+        try:
+            render_mod.render_plist(unused_tpl, Path(td) / "out_unused.plist", {"__PREFIX__": "/opt/bin", "__TYPO__": "/unused"})
+            raise AssertionError("Unused placeholder key should raise ValueError")
+        except ValueError:
+            pass
 
     # Cache key varies with codec_id, ref_wav, and duration_scale
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
@@ -712,6 +738,8 @@ def check_claude_voice_summary() -> None:
     """Drive the Claude Code summary mod with a fake engine; needs a node that strips TypeScript types."""
     node = shutil.which("node")
     if not node or subprocess.run([node, "-p", "process.features.typescript"], capture_output=True, text=True).stdout.strip() != "strip":
+        if os.environ.get("STRICT_TESTS") == "1":
+            raise AssertionError("STRICT_TESTS=1: node >= 22.18 is required for voice-summary tests")
         print("[SKIP] Claude voice-summary mod (needs node >= 22.18)")
         return
     mod = REPO / "integrations" / "claude-voice-summary" / "hooks" / "register.ts"
@@ -1006,6 +1034,11 @@ def main() -> None:
             wait_for_log(log_path, lambda rs: any(r.get("action") == "tts_timeout_or_bad_response" for r in rs), timeout=3.0, desc="slow TTS timeout")
 
             # 3.11 Hook with unclosed stdin pipe must NOT hang (exits quickly with {})
+            default_agy_before = sum(
+                1
+                for r in read_logs(log_path)
+                if r.get("agent") == "agy" and r.get("session") == "default" and r.get("action") == "dry_run_play"
+            )
             r_fd, w_fd = os.pipe()
             try:
                 t0_pipe = time.perf_counter()
@@ -1025,6 +1058,17 @@ def main() -> None:
                 if r_fd >= 0:
                     os.close(r_fd)
                 os.close(w_fd)
+            wait_for_log(
+                log_path,
+                lambda rs: sum(
+                    1
+                    for r in rs
+                    if r.get("agent") == "agy" and r.get("session") == "default" and r.get("action") == "dry_run_play"
+                )
+                >= default_agy_before + 1,
+                timeout=3.0,
+                desc="3.11 open-stdin agy stop drained",
+            )
 
             # 3.12 Hook event mapping + combined ERROR+fullyIdle=false test
             mock_tts.mode = "ok"
@@ -1044,41 +1088,45 @@ def main() -> None:
                     [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
                     input=json.dumps({"session_id": sid, "hook_event_name": "Stop", "background_tasks": [bg_task]}).encode("utf-8"),
                 )
-            for agent_arg, extra_flags, payload_in in (
-                ("agy", ["--emit-empty-json"], {"conversationId": "ask-1", "rootConversationId": "ask-1", "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question"}}),
-                ("agy", ["--emit-empty-json"], {"conversationId": "err-idle", "rootConversationId": "err-idle", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": True}),
-                ("agy", ["--emit-empty-json"], {"conversationId": "err-bg-l4", "rootConversationId": "err-bg-l4", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": False}),
-                ("claude", [], {"session_id": "cl-idle", "hook_event_name": "Notification", "notification_type": "idle_prompt"}),
-                ("claude", [], {"session_id": "cl-fail", "hook_event_name": "StopFailure"}),
-                ("claude", ["--event", "stop"], {"session_id": "cl-done", "hook_event_name": "Stop", "background_tasks": []}),
-                ("claude", ["--event", "error"], {"session_id": "cl-fail-bg", "hook_event_name": "StopFailure", "background_tasks": [bg_task]}),
-                ("claude", [], {"session_id": "cl-ask", "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}),
-                ("claude", [], {"session_id": "cl-plan", "hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}),
-                ("codex", [], {"thread_id": "cx-stop", "hook_event_name": "Stop"}),
-                ("codex", [], {"thread_id": "cx-perm", "hook_event_name": "PermissionRequest"}),
-                ("codex", [], {"thread_id": "cx-ask", "hook_event_name": "PreToolUse", "tool_name": "request_user_input"}),
-            ):
-                subprocess.check_output(
-                    [str(HOOK_BIN), "--agent", agent_arg, "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
-                    input=json.dumps(payload_in).encode("utf-8"),
+            hook_mapping_cases = [
+                ("agy", ["--emit-empty-json"], {"conversationId": "ask-1", "rootConversationId": "ask-1", "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question"}}, ("ask-1", "agy", "needs_input")),
+                ("agy", ["--emit-empty-json"], {"conversationId": "err-idle", "rootConversationId": "err-idle", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": True}, ("err-idle", "agy", "error")),
+                ("agy", ["--emit-empty-json"], {"conversationId": "err-bg-l4", "rootConversationId": "err-bg-l4", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": False}, ("err-bg-l4", "agy", "error")),
+                ("claude", [], {"session_id": "cl-idle", "hook_event_name": "Notification", "notification_type": "idle_prompt"}, ("cl-idle", "claude", "needs_input")),
+                ("claude", [], {"session_id": "cl-fail", "hook_event_name": "StopFailure"}, ("cl-fail", "claude", "error")),
+                ("claude", ["--event", "stop"], {"session_id": "cl-done", "hook_event_name": "Stop", "background_tasks": []}, ("cl-done", "claude", "stop")),
+                ("claude", ["--event", "error"], {"session_id": "cl-fail-bg", "hook_event_name": "StopFailure", "background_tasks": [bg_task]}, ("cl-fail-bg", "claude", "error")),
+                ("claude", [], {"session_id": "cl-ask", "hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}, ("cl-ask", "claude", "needs_input")),
+                ("claude", [], {"session_id": "cl-plan", "hook_event_name": "PreToolUse", "tool_name": "ExitPlanMode"}, ("cl-plan", "claude", "needs_input")),
+                ("codex", [], {"thread_id": "cx-stop", "hook_event_name": "Stop"}, ("cx-stop", "codex", "stop")),
+                ("codex", [], {"thread_id": "cx-perm", "hook_event_name": "PermissionRequest"}, ("cx-perm", "codex", "permission_prompt")),
+                ("codex", [], {"thread_id": "cx-ask", "hook_event_name": "PreToolUse", "tool_name": "request_user_input"}, ("cx-ask", "codex", "needs_input")),
+            ]
+            # Batch in groups of 4 (< maxQueueSize of 5) and drain each batch to prevent priority eviction flakes.
+            rows = []
+            for batch_idx in range(0, len(hook_mapping_cases), 4):
+                batch = hook_mapping_cases[batch_idx : batch_idx + 4]
+                for agent_arg, extra_flags, payload_in, _expected in batch:
+                    subprocess.check_output(
+                        [str(HOOK_BIN), "--agent", agent_arg, "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
+                        input=json.dumps(payload_in).encode("utf-8"),
+                    )
+                expected_batch = [expected for _, _, _, expected in batch]
+                rows = wait_for_log(
+                    log_path,
+                    lambda rs, exp=expected_batch: all(
+                        any(
+                            r.get("session") == sid
+                            and r.get("agent") == ag
+                            and r.get("ev") == ev
+                            and r.get("action") == "dry_run_play"
+                            for r in rs
+                        )
+                        for sid, ag, ev in exp
+                    ),
+                    timeout=3.0,
+                    desc=f"hook event mapping batch {batch_idx // 4 + 1} ({', '.join(sid for sid, _, _ in expected_batch)})",
                 )
-            rows = wait_for_log(
-                log_path,
-                lambda rs: any(r.get("session") == "ask-1" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "err-idle" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "err-bg-l4" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-idle" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-fail" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-done" and r.get("ev") == "stop" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-fail-bg" and r.get("ev") == "error" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-ask" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cl-plan" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cx-stop" and r.get("agent") == "codex" and r.get("ev") == "stop" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cx-perm" and r.get("agent") == "codex" and r.get("ev") == "permission_prompt" and r.get("action") == "dry_run_play" for r in rs)
-                and any(r.get("session") == "cx-ask" and r.get("agent") == "codex" and r.get("ev") == "needs_input" and r.get("action") == "dry_run_play" for r in rs),
-                timeout=3.0,
-                desc="hook event mapping (agy, claude, codex)",
-            )
             for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override"):
                 assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed event leaked: {suppressed_sid}"
 
@@ -1129,8 +1177,12 @@ def main() -> None:
                 assert not any(r.get("session") == muted for r in summary_rows), f"Muted event leaked: {muted}"
 
             # 3.12b End-to-end Pi & OMP TypeScript extensions executed with bun (if bun is installed)
-            bun_bin = subprocess.run(["which", "bun"], capture_output=True, text=True).stdout.strip()
-            if bun_bin:
+            bun_bin = shutil.which("bun")
+            if not bun_bin:
+                if os.environ.get("STRICT_TESTS") == "1":
+                    raise AssertionError("STRICT_TESTS=1: bun is required for Pi/OMP extension tests")
+                print("[SKIP] Pi & OMP TypeScript extensions (needs bun)")
+            else:
                 child_transcript = base / "child_pi.jsonl"
                 child_transcript.write_text(json.dumps({"parentSession": "root-s"}) + "\n", encoding="utf-8")
                 ext_driver = f"""
@@ -1161,7 +1213,8 @@ await piBus.emit("agent_settled", {{}}, headlessCtx("pi-headless"));
 await piBus.emit("agent_end", {{ messages: [{{ role: "assistant" }}] }}, tuiCtx("pi-child", {json.dumps(str(child_transcript))}));
 await piBus.emit("agent_settled", {{}}, tuiCtx("pi-child", {json.dumps(str(child_transcript))}));
 
-// Active Pi events: stop, error, ask_user, plan_mode_complete, ui_prompt_start(confirm)
+// Active Pi events (batched <= 4 with flush + drain pause to stay below maxQueueSize=5):
+// Batch 1 (3 active): stop, error, post-abort stop
 await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "end_turn" }}] }}, tuiCtx("pi-ok"));
 await piBus.emit("agent_settled", {{}}, tuiCtx("pi-ok"));
 await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "error", errorMessage: "rate_limit" }}] }}, tuiCtx("pi-err"));
@@ -1172,11 +1225,16 @@ await piBus.emit("agent_end", {{ messages: [] }}, tuiCtx("pi-abort-flag"));
 await piBus.emit("agent_settled", {{ aborted: true }}, tuiCtx("pi-abort-flag"));
 await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "stop" }}] }}, tuiCtx("pi-after-abort"));
 await piBus.emit("agent_settled", {{ aborted: false }}, tuiCtx("pi-after-abort"));
+await piBus.emit("session_shutdown", {{}}, tuiCtx("drain"));
+await new Promise((r) => setTimeout(r, 120));
+
+// Batch 2 (3 active): ask_user, ui_prompt_start(confirm), plan_mode_complete
 await piBus.emit("tool_execution_start", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
 await piBus.emit("tool_execution_end", {{ toolName: "ask_user", toolCallId: "q1" }}, tuiCtx("pi-ask"));
 await piBus.emit("ui_prompt_start", {{ kind: "confirm", title: "Allow?" }}, tuiCtx("pi-perm"));
 await piBus.emit("tool_execution_end", {{ toolName: "plan_mode_complete", isError: false, result: {{ details: {{ plan: "Step 1" }} }} }}, tuiCtx("pi-plan"));
 await piBus.emit("session_shutdown", {{}}, tuiCtx("pi-ok"));
+await new Promise((r) => setTimeout(r, 120));
 
 const ompBus = makeBus();
 ompExt(ompBus);
@@ -1187,10 +1245,15 @@ const ompSub = (sid) => ({{ agent: {{ kind: "sub" }}, sessionManager: {{ getSess
 await ompBus.emit("session_stop", {{ last_assistant_message: {{}} }}, ompSub("omp-sub"));
 await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompSub("omp-sub"));
 
-// Active OMP events: stop, error, approval, ask, propose plan
+// Active OMP events (batched <= 4 with flush + drain pause):
+// Batch 3 (3 active): stop, error, approval
 await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "end_turn" }} }}, ompMain("omp-ok"));
 await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "error", errorMessage: "boom" }} }}, ompMain("omp-err"));
 await ompBus.emit("tool_approval_requested", {{ toolName: "bash" }}, ompMain("omp-perm"));
+await ompBus.emit("session_shutdown", {{}}, ompMain("drain"));
+await new Promise((r) => setTimeout(r, 120));
+
+// Batch 4 (2 active): ask, propose plan
 await ompBus.emit("tool_execution_start", {{ toolName: "ask" }}, ompMain("omp-ask"));
 await ompBus.emit("tool_execution_end", {{ toolName: "write", isError: false, result: {{ details: {{ xdev: {{ tool: "propose" }} }} }} }}, ompMain("omp-plan"));
 await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
