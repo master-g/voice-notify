@@ -1382,6 +1382,28 @@ def main() -> None:
             assert any(r.get("session") == "blk-mic_unknown" and "blocked_mic_unknown" in str(r.get("reason")) for r in rows)
             assert len(mock_tts.requests) == reqs_before, "Blocked route must not invoke runtime TTS!"
 
+            # 3.4b Route-blocked event rolls back dedup keys so a retry once headphones reconnect plays
+            r_blk_perm = send_uds(
+                sock,
+                {"agent": "claude", "event": "permission_prompt", "dedup_tool": "Bash", "session": "route-rb-1", "sim_route": "airpods_call", "dry_run": True},
+            )
+            assert r_blk_perm["status"] == "enqueued", r_blk_perm
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "route-rb-1" and r.get("action") == "blocked_preplay" for r in rs),
+                desc="route-rb-1 blocked_preplay",
+            )
+            r_retry_ok = send_uds(
+                sock,
+                {"agent": "claude", "event": "permission_prompt", "session": "route-rb-1", "sim_route": "airpods_ok", "dry_run": True},
+            )
+            assert r_retry_ok["status"] == "enqueued", f"Route-blocked event poisoned dedup: {r_retry_ok}"
+            wait_for_log(
+                log_path,
+                lambda rs: any(r.get("session") == "route-rb-1" and r.get("action") == "dry_run_play" for r in rs),
+                desc="route-rb-1 retry played after route rollback",
+            )
+
             # 3.5 Static multi-variant fast-path: strictly assert 4 plays, 0 TTS calls, 0 consecutive repeats
             for idx in range(4):
                 r = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"rot-{idx}", "sim_route": "airpods_ok", "dry_run": True})
@@ -1551,6 +1573,16 @@ def main() -> None:
                     [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
                     input=json.dumps({"session_id": sid, "hook_event_name": "Stop", "background_tasks": [bg_task]}).encode("utf-8"),
                 )
+            # Non-alert lifecycle hooks (PostToolUse, SubagentStop, PostInvocation) are suppressed without --event.
+            for agent_arg, extra_flags, payload_in in (
+                ("claude", [], {"hook_event_name": "PostToolUse", "session_id": "sup-post"}),
+                ("codex", [], {"hook_event_name": "SubagentStop", "thread_id": "sup-cx-sub"}),
+                ("agy", ["--emit-empty-json"], {"hookEventName": "PostInvocation", "conversationId": "sup-agy-post", "rootConversationId": "sup-agy-post"}),
+            ):
+                subprocess.check_output(
+                    [str(HOOK_BIN), "--agent", agent_arg, "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *extra_flags],
+                    input=json.dumps(payload_in).encode("utf-8"),
+                )
             hook_mapping_cases = [
                 ("agy", ["--emit-empty-json"], {"conversationId": "ask-1", "rootConversationId": "ask-1", "hookEventName": "PreToolUse", "toolCall": {"name": "ask_question"}}, ("ask-1", "agy", "needs_input")),
                 ("agy", ["--emit-empty-json"], {"conversationId": "err-idle", "rootConversationId": "err-idle", "hookEventName": "Stop", "terminationReason": "ERROR", "fullyIdle": True}, ("err-idle", "agy", "error")),
@@ -1590,7 +1622,7 @@ def main() -> None:
                     timeout=3.0,
                     desc=f"hook event mapping batch {batch_idx // 4 + 1} ({', '.join(sid for sid, _, _ in expected_batch)})",
                 )
-            for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override"):
+            for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override", "sup-post", "sup-cx-sub", "sup-agy-post"):
                 assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed event leaked: {suppressed_sid}"
 
             # 3.12a0 Claude fires PreToolUse + PermissionRequest for one question, then a tool-less Notification ~6 s later.
@@ -1897,6 +1929,36 @@ await ompBus.emit("session_shutdown", {{}}, ompMain("omp-ok"));
             )
             wait_for_log(log_path, lambda rs: any(r.get("session") == "big-1" and r.get("action") == "dry_run_play" for r in rs), desc="large hook payload")
             assert (os.stat(log_path).st_mode & 0o777) == 0o600, "daemon.jsonl must be 0600"
+
+            # 3.18c Truncated >1 MB stdin fails closed even with --event stop; whitespace-only stdin still honors --event
+            trunc_payload = json.dumps(
+                {"hook_event_name": "Stop", "session_id": "trunc-bg", "background_tasks": [{"id": "1"}], "pad": "x" * 1_200_000}
+            ).encode("utf-8")
+            assert len(trunc_payload) > 1_100_000
+            subprocess.run(
+                [str(HOOK_BIN), "--agent", "claude", "--event", "stop", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run"],
+                input=trunc_payload,
+                check=True,
+            )
+            subprocess.run(
+                [str(HOOK_BIN), "--agent", "claude", "--event", "error", "--sim-route", "airpods_ok", "--dry-run"],
+                input=b"\n",
+                env=env_with_base,
+                check=True,
+            )
+            ws_rows = wait_for_log(
+                log_path,
+                lambda rs: any(
+                    r.get("agent") == "claude" and r.get("ev") == "error" and r.get("session") == "default" and r.get("action") == "dry_run_play"
+                    for r in rs
+                ),
+                desc="whitespace-only stdin honors explicit --event",
+            )
+            assert not any(r.get("session") == "trunc-bg" for r in ws_rows), "Truncated >1 MB stdin leaked trunc-bg!"
+            assert not any(
+                r.get("agent") == "claude" and r.get("ev") == "stop" and r.get("session") == "default"
+                for r in ws_rows
+            ), "Truncated >1 MB stdin fell open to session='default'!"
 
             # 3.19 Missing notify.sock fail-safe for agy
             t0_m = time.perf_counter()

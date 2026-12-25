@@ -628,6 +628,7 @@ final class VoiceNotifyDaemon {
 
     private let logQueue = DispatchQueue(label: "voice-notifyd.log", qos: .utility)
     private let logLock = NSLock()
+    private let cleanupLock = NSLock()
     private let isoFormatter = ISO8601DateFormatter()
 
     func logAsync(_ fields: [String: Any]) {
@@ -1005,12 +1006,20 @@ final class VoiceNotifyDaemon {
         return r
     }
 
+    private func rollbackDedupKeys(for item: QueuedEvent) {
+        cond.lock()
+        for key in [item.dedupKey, item.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == item.enqueuedAt {
+            recentKeys.removeValue(forKey: key)
+        }
+        cond.unlock()
+    }
+
     private func popHighestPriority() -> QueuedEvent? {
         cond.lock()
         while queue.isEmpty && running {
             cond.wait(until: Date().addingTimeInterval(0.5))
         }
-        if !running && queue.isEmpty {
+        if !running {
             cond.unlock()
             return nil
         }
@@ -1083,6 +1092,7 @@ final class VoiceNotifyDaemon {
                 "dev": finalVerdict.output.name,
                 "source": source,
             ])
+            rollbackDedupKeys(for: item)
             return
         }
 
@@ -1192,6 +1202,7 @@ final class VoiceNotifyDaemon {
             let (preOk, preReason, preDev) = evaluateRoute(simulated: item.simulatedRoute)
             if !preOk {
                 log(["action": "blocked_preplay", "agent": item.agent, "ev": item.event, "session": item.session, "reason": preReason, "dev": preDev])
+                rollbackDedupKeys(for: item)
                 continue
             }
 
@@ -1252,6 +1263,7 @@ final class VoiceNotifyDaemon {
                     "dev": postDev,
                     "source": source,
                 ])
+                rollbackDedupKeys(for: item)
                 continue
             }
 
@@ -1302,19 +1314,27 @@ final class VoiceNotifyDaemon {
     }
 
     private func cleanupSocketAndLock() {
-        if serverFD >= 0 {
-            close(serverFD)
-            serverFD = -1
+        cleanupLock.lock()
+        let sfd = serverFD
+        serverFD = -1
+        let dev = boundSockDev
+        let ino = boundSockIno
+        boundSockDev = nil
+        boundSockIno = nil
+        let lfd = lockFD
+        lockFD = -1
+        cleanupLock.unlock()
+
+        if sfd >= 0 {
+            _ = Darwin.shutdown(sfd, SHUT_RDWR)
+            close(sfd)
         }
-        if let dev = boundSockDev, let ino = boundSockIno {
+        if let dev = dev, let ino = ino {
             try? safeUnlinkSocketIfMatch(path: sockPath, expectedDev: dev, expectedIno: ino)
-            boundSockDev = nil
-            boundSockIno = nil
         }
-        if lockFD >= 0 {
-            _ = flock(lockFD, LOCK_UN)
-            close(lockFD)
-            lockFD = -1
+        if lfd >= 0 {
+            _ = flock(lfd, LOCK_UN)
+            close(lfd)
         }
     }
 
@@ -1374,7 +1394,10 @@ final class VoiceNotifyDaemon {
             throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "chmod(0700) failed on base directory: \(baseDir)"])
         }
         try acquireInstanceLock()
-        defer { cleanupSocketAndLock() }
+        defer {
+            cleanupSocketAndLock()
+            logQueue.sync {}
+        }
 
         for path in [logPath, logPath + ".1"] {
             var lst = stat()
@@ -1442,11 +1465,12 @@ final class VoiceNotifyDaemon {
         let errLock = NSLock()
         var fatalAcceptError: Error? = nil
 
+        let listenFD = serverFD
         let acceptThread = Thread { [weak self] in
             guard let self = self else { return }
             var consecutiveResourceErrors = 0
             while self.isRunning() {
-                let cli = accept(self.serverFD, nil, nil)
+                let cli = accept(listenFD, nil, nil)
                 if cli < 0 {
                     let err = errno
                     if !self.isRunning() { break }

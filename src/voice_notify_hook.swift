@@ -77,7 +77,7 @@ private func basename(_ path: String) -> String {
 }
 
 /// Bounded non-blocking stdin read capped by a monotonic deadline so an unclosed pipe never stalls the hook.
-private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval) -> Data {
+private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval) -> (data: Data, truncated: Bool) {
     let origFlags = fcntl(STDIN_FILENO, F_GETFL, 0)
     if origFlags >= 0 {
         _ = fcntl(STDIN_FILENO, F_SETFL, origFlags | O_NONBLOCK)
@@ -89,8 +89,10 @@ private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval)
     }
 
     var out = Data()
+    var truncated = false
     var buf = [UInt8](repeating: 0, count: 65_536)
-    while out.count < maxBytes {
+    let limit = maxBytes + 1
+    while out.count < limit {
         let remaining = deadline - monotonicNow()
         if remaining <= 0 { break }
         let pollMs = Int32(min(Double(Int32.max), max(1.0, ceil(remaining * 1000.0))))
@@ -102,7 +104,7 @@ private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval)
         }
         if prc == 0 { break }
 
-        let toRead = min(buf.count, maxBytes - out.count)
+        let toRead = min(buf.count, limit - out.count)
         let n = read(STDIN_FILENO, &buf, toRead)
         if n < 0 {
             if errno == EINTR { continue }
@@ -111,8 +113,21 @@ private func readBoundedStdin(maxBytes: Int = 1_048_576, deadline: TimeInterval)
         }
         if n == 0 { break }
         out.append(contentsOf: buf[0..<n])
+        if out.count > maxBytes {
+            truncated = true
+            break
+        }
     }
-    return out
+    return (out, truncated)
+}
+
+private func isAsciiWhitespaceOnly(_ data: Data) -> Bool {
+    for b in data {
+        if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+            return false
+        }
+    }
+    return true
 }
 
 private func connectWithDeadline(fd: Int32, path: String, deadline: TimeInterval) -> Bool {
@@ -232,6 +247,21 @@ private func isClaudeQuestion(_ json: [String: Any]) -> Bool {
         && ["AskUserQuestion", "ExitPlanMode"].contains(json["tool_name"] as? String ?? "")
 }
 
+private let ignoredLifecycleHooks: Set<String> = [
+    "sessionstart",
+    "sessionend",
+    "posttooluse",
+    "posttoolusefailure",
+    "preinvocation",
+    "postinvocation",
+    "userpromptsubmit",
+    "subagentstart",
+    "subagentstop",
+    "precompact",
+    "teammateidle",
+    "taskcompleted",
+]
+
 private func mapClaudeEvent(_ json: [String: Any]) -> String? {
     if let nt = (json["notification_type"] as? String)?.lowercased(), !nt.isEmpty {
         switch nt {
@@ -242,6 +272,7 @@ private func mapClaudeEvent(_ json: [String: Any]) -> String? {
         }
     }
     if let hn = (json["hook_event_name"] as? String) ?? (json["hookEventName"] as? String), !hn.isEmpty {
+        if ignoredLifecycleHooks.contains(hn.lowercased()) { return nil }
         switch hn {
         case "Stop": return hasClaudeBackgroundTasks(json) ? nil : "stop"
         case "StopFailure", "PermissionDenied": return "error"
@@ -261,6 +292,7 @@ private func mapClaudeEvent(_ json: [String: Any]) -> String? {
 
 private func mapCodexEvent(_ json: [String: Any]) -> String? {
     let hn = (json["hook_event_name"] as? String) ?? (json["hookEventName"] as? String) ?? ""
+    if !hn.isEmpty && ignoredLifecycleHooks.contains(hn.lowercased()) { return nil }
     switch hn {
     case "Stop": return "stop"
     case "PermissionRequest": return "permission_prompt"
@@ -308,6 +340,9 @@ private func mapAgyEvent(_ json: [String: Any], allowSubagent: Bool) -> String? 
         return nil
     }
     let hn = (json["hookEventName"] as? String) ?? (json["hook_event_name"] as? String) ?? ""
+    if !hn.isEmpty && ignoredLifecycleHooks.contains(hn.lowercased()) {
+        return nil
+    }
     switch hn {
     case "Stop":
         return mapAgyStopEvent(json)
@@ -335,6 +370,14 @@ private func mapAgyEvent(_ json: [String: Any], allowSubagent: Bool) -> String? 
 // Fast check: if SSD isn't mounted or socket missing, exit silently immediately.
 guard access(sockPath, F_OK) == 0 else { finish() }
 
+if agent.lowercased() == "claude",
+   textOverride == nil,
+   ProcessInfo.processInfo.environment["VOICE_NOTIFY_SUMMARY"] == "1",
+   let ev = eventOverride?.lowercased(),
+   ev == "stop" || ev == "permission_prompt" || ev == "permission_request" {
+    finish()
+}
+
 var eventName: String? = eventOverride
 var sessionID = "default"
 var projectName: String? = projectOverride
@@ -345,9 +388,13 @@ var isQuestion = false
 // Read stdin only if non-TTY (bounded by <= 40 ms slice inside the unified 80 ms processDeadline).
 if isatty(STDIN_FILENO) == 0 {
     let stdinDeadline = min(monotonicNow() + 0.04, processDeadline)
-    let stdinData = readBoundedStdin(deadline: stdinDeadline)
-    if !stdinData.isEmpty,
-       let json = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] {
+    let (stdinData, stdinTruncated) = readBoundedStdin(deadline: stdinDeadline)
+    if !isAsciiWhitespaceOnly(stdinData) {
+        guard !stdinTruncated,
+              let json = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] else {
+            // Fail closed on truncated or unparseable non-empty stdin so suppression guards are never bypassed.
+            finish()
+        }
         if let sid = (json["session_id"] as? String)
             ?? (json["thread_id"] as? String)
             ?? (json["conversationId"] as? String)
