@@ -1,6 +1,7 @@
 // voice-summary: a Claude Code mod that asks Haiku for a short Japanese summary of the final reply, a
 // question, or a permission request, and hands it to voice-notify-hook. Any failure plays the static clip.
 // While loaded it sets VOICE_NOTIFY_SUMMARY=1, which mutes the settings hooks for these events only.
+import { lstatSync } from 'node:fs'
 import type { EngineInterface, Register } from 'claude-code'
 
 const MODEL_TIMEOUT_MS = 5000
@@ -42,10 +43,10 @@ const KANA: Record<string, string> = {
 }
 
 const SECRET =
-  /sk-[\w-]{16,}|gh[pousr]_\w{20,}|AKIA[0-9A-Z]{16}|-----BEGIN|eyJ[\w-]{20,}\.|(?:password|passwd|secret|token|api[_-]?key|密码|口令|密钥)["'\s]*[:=：是为]+\s*["']?[^\s"'，。]{4,}|(?:验证码|校验码|verification code|one-time code|OTP|確認コード|認証コード)\D{0,12}\d{4,8}/i
+  /sk-[\w-]{16,}|gh[pousr]_\w{20,}|github_pat_\w{20,}|hf_[A-Za-z0-9]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[\w-]{16,}|npm_[A-Za-z0-9]{20,}|pypi-[\w-]{20,}|-----BEGIN|eyJ[\w-]{20,}\.|\bBearer\s+[A-Za-z0-9._~+/=-]{12,}|:\/\/[^/\s:@]+:[^/\s@]{4,}@|(?:(?:[A-Z0-9_]*_)?(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)(?:_[A-Z0-9_]+)?|密码|口令|密钥)["'\s]*[:=：是为]+\s*["']?[^\s"'，。]{4,}|--(?:api-?key|token|password|passwd|secret)\s+["']?[^\s"']{4,}|(?:验证码|校验码|verification code|one-time code|OTP|確認コード|認証コード)\D{0,12}\d{4,8}/i
 
 type Kind = 'stop' | 'ask'
-type Job = { kind: Kind; event: string; session: string; cwd: string; text: string; tool?: string }
+type Job = { kind: Kind; event: string; session: string; cwd: string; text: string; tool?: string; toolUseId?: string }
 
 /** Keeps the opening (the conclusion) and the ending (what the user must do) of a long reply. */
 export const clip = (text: string): string =>
@@ -75,19 +76,61 @@ export const describe = (tool: string, input: unknown): string => {
   return `Tool ${tool} requests permission: ${JSON.stringify(input)}`
 }
 
+const expandHome = (raw: string, home: string): string => {
+  if (!home) return raw
+  if (raw === '~') return home
+  if (raw.startsWith('~/')) return `${home}/${raw.slice(2)}`
+  return raw
+}
+
+const hasRuntimeTTS = async ($: EngineInterface): Promise<boolean> => {
+  const home = (await $.env.get('HOME'))?.trim() ?? ''
+  let baseDir = (await $.env.get('VOICE_NOTIFY_BASE_DIR'))?.trim() ?? ''
+  if (baseDir) {
+    baseDir = expandHome(baseDir, home)
+  } else if (home) {
+    try {
+      const raw = await $.fs.read(`${home}/.config/voice-notify/base_dir`)
+      const first = raw.split(/\r?\n/)[0]?.trim() ?? ''
+      if (first) baseDir = expandHome(first, home)
+    } catch {
+      // Fall through to default macOS Application Support path.
+    }
+  }
+  if (!baseDir && home) {
+    baseDir = `${home}/Library/Application Support/voice-notify`
+  }
+  if (!baseDir) return false
+  try {
+    return lstatSync(`${baseDir}/tts.sock`).isSocket()
+  } catch {
+    return false
+  }
+}
+
 const readKana = async ($: EngineInterface): Promise<Record<string, string>> => {
   try {
-    const home = await $.env.get('HOME')
-    return JSON.parse(await $.fs.read(`${home}/.config/voice-notify/kana.json`)) as Record<string, string>
+    const home = (await $.env.get('HOME'))?.trim()
+    if (!home) return {}
+    const parsed: unknown = JSON.parse(await $.fs.read(`${home}/.config/voice-notify/kana.json`))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string') out[k] = v
+    }
+    return out
   } catch {
     return {}
   }
 }
 
 const notify = async ($: EngineInterface, job: Job, text?: string) => {
-  const home = await $.env.get('HOME')
+  const customBin = (await $.env.get('VOICE_NOTIFY_HOOK_BIN'))?.trim()
+  const home = (await $.env.get('HOME'))?.trim()
+  const hookBin = customBin || (home ? `${home}/.local/bin/voice-notify-hook` : '')
+  if (!hookBin) return
   await $.process.run(
-    [`${home}/.local/bin/voice-notify-hook`, '--agent', 'claude', '--event', job.event, ...(text ? ['--text', text] : [])],
+    [hookBin, '--agent', 'claude', '--event', job.event, ...(text ? ['--text', text] : [])],
     { env: { VOICE_NOTIFY_SUMMARY: '' }, stdin: JSON.stringify({ session_id: job.session }), timeoutMs: 2000 },
   )
 }
@@ -95,14 +138,17 @@ const notify = async ($: EngineInterface, job: Job, text?: string) => {
 const announce = async ($: EngineInterface, job: Job, signal: AbortSignal) => {
   let text: string | undefined
   try {
-    if (job.text.trim() !== '' && !hasSecret(job.text)) {
+    if (job.text.trim() !== '' && !hasSecret(job.text) && (await hasRuntimeTTS($))) {
       const kana = await readKana($)
       const project = job.cwd.split('/').filter(Boolean).pop() ?? ''
+      const reading = project
+        ? (kana[project] ?? Object.entries(kana).find(([k]) => k.toLowerCase() === project.toLowerCase())?.[1] ?? '')
+        : ''
       const reply = await $.model.complete(
         {
           model: 'claude-haiku-5-5',
           system: [{ text: SYSTEM, cache: true }],
-          prompt: JSON.stringify({ kind: job.kind, reading: kana[project] ?? '', text: clip(job.text) }),
+          prompt: JSON.stringify({ kind: job.kind, reading, text: clip(job.text) }),
           schema: SCHEMA,
           effort: 'low',
           maxTokens: 300,
@@ -125,21 +171,28 @@ const announce = async ($: EngineInterface, job: Job, signal: AbortSignal) => {
 
 export const register: Register = on => {
   let isActive = false
-  let pending: { tool?: string; stop: AbortController } | undefined
+  let pending: { tool?: string; toolUseId?: string; stop: AbortController } | undefined
 
   const start = ($: EngineInterface, job: Job) => {
     if (!isActive) return
     pending?.stop.abort()
     const stop = new AbortController()
-    pending = { tool: job.tool, stop }
+    pending = { tool: job.tool, toolUseId: job.toolUseId, stop }
     // A timer outlives the dispatch, so the turn never waits for the summary.
-    $.clock.after(0, () => void announce($, job, stop.signal).catch(() => undefined))
+    $.clock.after(0, () => {
+      void announce($, job, stop.signal)
+        .catch(() => undefined)
+        .finally(() => {
+          if (pending?.stop === stop) pending = undefined
+        })
+    })
   }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    // A `claude -p` process exits right after its reply; leave its alerts to the settings hooks.
-    isActive = e.isInteractive || (await $.env.get('CLAUDE_CODE_ENTRYPOINT')) !== 'sdk-cli'
+    // Non-interactive SDK runs (`claude -p`, TypeScript/Python SDK) exit or run headless; leave alerts to settings hooks.
+    const ep = ((await $.env.get('CLAUDE_CODE_ENTRYPOINT')) ?? '').trim()
+    isActive = Boolean(e.isInteractive) || !ep.startsWith('sdk-')
     const set = await $.env.set('VOICE_NOTIFY_SUMMARY', isActive ? '1' : undefined)
     if ('deny' in set && set.deny !== undefined) isActive = false
     return started
@@ -161,7 +214,15 @@ export const register: Register = on => {
   on('classic.PermissionRequest', ($, e, next) => {
     // Their own PreToolUse below already announced these two.
     if (e.tool_name !== 'AskUserQuestion' && e.tool_name !== 'ExitPlanMode')
-      start($, { kind: 'ask', event: 'permission_prompt', session: e.session_id, cwd: e.cwd, tool: e.tool_name, text: describe(e.tool_name, e.tool_input) })
+      start($, {
+        kind: 'ask',
+        event: 'permission_prompt',
+        session: e.session_id,
+        cwd: e.cwd,
+        tool: e.tool_name,
+        toolUseId: (e as { tool_use_id?: string }).tool_use_id,
+        text: describe(e.tool_name, e.tool_input),
+      })
     return next(e)
   })
 
@@ -173,7 +234,14 @@ export const register: Register = on => {
 
   // Already answered: drop a summary that is still being written.
   on('classic.PostToolUse', ($, e, next) => {
-    if (pending?.tool === e.tool_name) pending.stop.abort()
+    if (pending) {
+      const postId = (e as { tool_use_id?: string }).tool_use_id
+      if (pending.toolUseId && postId) {
+        if (pending.toolUseId === postId) pending.stop.abort()
+      } else if (pending.tool === e.tool_name) {
+        pending.stop.abort()
+      }
+    }
     return next(e)
   })
   on('classic.UserPromptSubmit', ($, e, next) => {

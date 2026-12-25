@@ -743,7 +743,18 @@ def check_claude_voice_summary() -> None:
         print("[SKIP] Claude voice-summary mod (needs node >= 22.18)")
         return
     mod = REPO / "integrations" / "claude-voice-summary" / "hooks" / "register.ts"
-    driver = "import { clip, describe, hasSecret, register, spoken } from " + json.dumps(mod.as_uri()) + r""";
+    with tempfile.TemporaryDirectory(prefix="vn-sum-") as td_sum:
+        tts_sock_path = Path(td_sum) / "tts.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(tts_sock_path))
+            os.chmod(tts_sock_path, 0o600)
+            driver = (
+                "import { clip, describe, hasSecret, register, spoken } from "
+                + json.dumps(mod.as_uri())
+                + ";\nconst DEFAULT_BASE_DIR = "
+                + json.dumps(td_sum)
+                + r""";
 import assert from "node:assert/strict";
 
 assert.equal(spoken("PRをmainにpushしました。。"), "プルリクエストをメインにプッシュしました。");
@@ -753,35 +764,66 @@ assert.equal(spoken("あ".repeat(121)), undefined);
 assert.equal(spoken(" 。"), undefined);
 const long = clip("始" + "x".repeat(9000) + "终");
 assert.ok(long.length < 6100 && long.startsWith("始") && long.endsWith("终"));
-for (const s of ["token: abcd1234", "ghp_" + "a".repeat(30), "验证码 482913", '"api_key": "zzzzzz"']) assert.ok(hasSecret(s), s);
+for (const s of [
+  "token: abcd1234",
+  "ghp_" + "a".repeat(30),
+  "github_pat_" + "a".repeat(24),
+  "hf_" + "b".repeat(24),
+  "ASIA" + "A".repeat(16),
+  "AIza" + "c".repeat(32),
+  "xoxb-" + "d".repeat(20),
+  "npm_" + "e".repeat(24),
+  "pypi-" + "f".repeat(24),
+  "AWS_SECRET_ACCESS_KEY=" + "z".repeat(12),
+  "PRIVATE_KEY=" + "p".repeat(12),
+  "Authorization: Bearer " + "t".repeat(20),
+  "curl --api-key " + "k".repeat(12),
+  "https://user:pass1234@example.com/api",
+  "验证码 482913",
+  '"api_key": "zzzzzz"',
+]) assert.ok(hasSecret(s), s);
 for (const s of ["超时已修复，测试通过。", "密钥出现在启动参数里，建议更换。", "used 1200 tokens"]) assert.ok(!hasSecret(s), s);
 assert.match(describe("AskUserQuestion", { questions: [{ question: "装吗？", options: [{ label: "装" }, { label: "不装" }] }] }), /装吗？ 选项：装；不装/);
 
-async function session({ reply, interactive = true, entrypoint = "cli" } = {}) {
-  const hooks = {}, env = { HOME: "/h", CLAUDE_CODE_ENTRYPOINT: entrypoint }, sent = [], asked = [], timers = [];
+async function session({ reply, interactive = true, entrypoint = "cli", baseDir = DEFAULT_BASE_DIR, kanaRaw, cwd = "/w/p", hookBin } = {}) {
+  const hooks = {};
+  const env = {
+    HOME: "/h",
+    CLAUDE_CODE_ENTRYPOINT: entrypoint,
+    ...(baseDir !== undefined ? { VOICE_NOTIFY_BASE_DIR: baseDir } : {}),
+    ...(hookBin !== undefined ? { VOICE_NOTIFY_HOOK_BIN: hookBin } : {}),
+  };
+  const sent = [], asked = [], timers = [];
   register((name, fn) => { hooks[name] = fn; });
   const $ = {
     env: { get: async k => env[k], set: async (k, v) => { env[k] = v; return {}; } },
-    fs: { read: async () => { throw new Error("absent"); } },
+    fs: { read: async (p) => { if (kanaRaw !== undefined && p.endsWith("/kana.json")) return kanaRaw; throw new Error("absent"); } },
     clock: { after: (_, fn) => { timers.push(fn); } },
-    session: { id: async () => "s", cwd: async () => "/w/p" },
+    session: { id: async () => "s", cwd: async () => cwd },
     process: { run: async (argv, init) => { sent.push({ argv, init }); return { exitCode: 0 }; } },
     model: { complete: async (req, opt) => { asked.push(req); return reply(req, opt); } },
   };
-  const fire = async (name, e, result = {}) => hooks[name]($, { session_id: "s", cwd: "/w/p", ...e }, async () => result);
-  const settle = async () => { for (const fn of timers.splice(0)) fn(); await new Promise(r => setTimeout(r, 5)); };
+  const fire = async (name, e, result = {}) => hooks[name]($, { session_id: "s", cwd, ...e }, async () => result);
+  const settle = async () => { for (const fn of timers.splice(0)) fn(); await new Promise(r => setTimeout(r, 10)); };
   await fire("session.start", { isInteractive: interactive });
   return { env, sent, asked, fire, settle };
 }
 const says = (speak, ja) => async () => ({ isAnswered: true, text: JSON.stringify({ speak, ja }) });
 const texts = s => s.sent.map(x => [x.argv[x.argv.indexOf("--event") + 1], x.argv.includes("--text") ? x.argv.at(-1) : null]);
 
-let s = await session({ reply: says(true, "テストは通りました。") });
+let s = await session({ reply: says(true, "テストは通りました。"), hookBin: "/custom/voice-notify-hook" });
 assert.equal(s.env.VOICE_NOTIFY_SUMMARY, "1");
 await s.fire("classic.Stop", { last_assistant_message: "测试通过" }); await s.settle();
 assert.deepEqual(texts(s), [["stop", "テストは通りました。"]]);
+assert.equal(s.sent[0].argv[0], "/custom/voice-notify-hook");
 assert.equal(s.sent[0].init.env.VOICE_NOTIFY_SUMMARY, ""); // its own call must not be muted
 assert.equal(JSON.parse(s.sent[0].init.stdin).session_id, "s");
+
+// Missing tts.sock skips Haiku completely and falls back immediately to the static clip.
+s = await session({ reply: says(true, "呼ばれないはずです。"), baseDir: "/nonexistent-vn-dir" });
+await s.fire("classic.Stop", { last_assistant_message: "测试完成" }); await s.settle();
+assert.equal(s.asked.length, 0);
+assert.deepEqual(texts(s), [["stop", null]]);
 
 // Paused, blocked and "nothing to report" turns stay silent.
 s = await session({ reply: says(false, "") });
@@ -815,16 +857,44 @@ for (const [name, e] of [["classic.PostToolUse", { tool_name: "Bash" }], ["class
   assert.equal(s.sent.length, 0);
 }
 
-// `claude -p` exits before a summary could play: leave its alerts to the settings hooks.
-s = await session({ reply: says(true, "はい。"), interactive: false, entrypoint: "sdk-cli" });
-assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
-await s.fire("classic.Stop", { last_assistant_message: "x" }); await s.settle();
+// Concurrent same-name Bash tools: unrelated PostToolUse(tu_1) must not cancel pending PermissionRequest(tu_2).
+s = await session({ reply: says(true, "ステータス確認を許可しますか。") });
+await s.fire("classic.PermissionRequest", { tool_name: "Bash", tool_use_id: "tu_2", tool_input: { command: "git status" } });
+await s.fire("classic.PostToolUse", { tool_name: "Bash", tool_use_id: "tu_1" }); await s.settle();
+assert.equal(s.sent.length, 1);
+
+s = await session({ reply: says(true, "ステータス確認を許可しますか。") });
+await s.fire("classic.PermissionRequest", { tool_name: "Bash", tool_use_id: "tu_2", tool_input: { command: "git status" } });
+await s.fire("classic.PostToolUse", { tool_name: "Bash", tool_use_id: "tu_2" }); await s.settle();
 assert.equal(s.sent.length, 0);
+
+// Non-interactive SDK sessions (`sdk-cli`, `sdk-ts`) leave alerts to the settings hooks.
+for (const ep of ["sdk-cli", "sdk-ts"]) {
+  s = await session({ reply: says(true, "はい。"), interactive: false, entrypoint: ep });
+  assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
+  await s.fire("classic.Stop", { last_assistant_message: "x" }); await s.settle();
+  assert.equal(s.sent.length, 0);
+}
+
+// Hardened kana.json: `null` never throws, and project lookup is case-insensitive.
+s = await session({ reply: says(true, "完了しました。"), kanaRaw: "null" });
+await s.fire("classic.Stop", { last_assistant_message: "done" }); await s.settle();
+assert.equal(JSON.parse(s.asked[0].prompt).reading, "");
+assert.deepEqual(texts(s), [["stop", "完了しました。"]]);
+
+s = await session({ reply: says(true, "マイプロの作業が完了。"), kanaRaw: JSON.stringify({ MyProj: "マイプロ" }), cwd: "/w/myproj" });
+await s.fire("classic.Stop", { last_assistant_message: "done" }); await s.settle();
+assert.equal(JSON.parse(s.asked[0].prompt).reading, "マイプロ");
+assert.deepEqual(texts(s), [["stop", "マイプロの作業が完了。"]]);
+
 s = await session({ reply: says(true, "はい。") });
 await s.fire("session.end", { reason: "unload" });
 assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
 """
-    subprocess.run([node, "--input-type=module", "-e", driver], check=True, timeout=30)
+            )
+            subprocess.run([node, "--input-type=module", "-e", driver], check=True, timeout=30)
+        finally:
+            srv.close()
     print("[PASS] Claude voice-summary mod: text gates, static fallback, answered/paused suppression")
 
 
