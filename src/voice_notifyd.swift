@@ -895,8 +895,10 @@ final class VoiceNotifyDaemon {
         // Claude follows PermissionRequest (has tool_name) with a Notification that has none. Remember a
         // tool-less key too, so that follow-up counts as a duplicate while distinct tools stay separate.
         let isPermission = event == "permission_prompt" || event == "permission_request"
-        let genericKey: String? = isPermission && (text ?? "").isEmpty ? "\(agent)|\(session)|permission" : nil
-        let lookupKey = (tool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
+        // A question is followed by the same Notification, so it records the key too, but is never matched against it.
+        let isQuestion = event == "needs_input" && (json["question"] as? Bool) ?? false
+        let genericKey: String? = (isPermission && (text ?? "").isEmpty) || isQuestion ? "\(agent)|\(session)|permission" : nil
+        let lookupKey = isPermission && (tool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
         let window = dedupWindow(for: event)
 
         cond.lock()

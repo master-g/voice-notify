@@ -225,6 +225,13 @@ private func isAnnouncedBySummaryMod(_ json: [String: Any]) -> Bool {
     }
 }
 
+/// Claude fires both PreToolUse and PermissionRequest for these tools: one question to the user, not two alerts.
+private func isClaudeQuestion(_ json: [String: Any]) -> Bool {
+    let hn = (json["hook_event_name"] as? String) ?? (json["hookEventName"] as? String) ?? ""
+    return ["PreToolUse", "PermissionRequest"].contains(hn)
+        && ["AskUserQuestion", "ExitPlanMode"].contains(json["tool_name"] as? String ?? "")
+}
+
 private func mapClaudeEvent(_ json: [String: Any]) -> String? {
     if let nt = (json["notification_type"] as? String)?.lowercased(), !nt.isEmpty {
         switch nt {
@@ -332,6 +339,7 @@ var eventName: String? = eventOverride
 var sessionID = "default"
 var projectName: String? = projectOverride
 var toolName: String? = nil
+var isQuestion = false
 
 // Read stdin only if non-TTY (bounded by <= 40 ms slice inside the unified 80 ms processDeadline).
 if isatty(STDIN_FILENO) == 0 {
@@ -369,6 +377,11 @@ if isatty(STDIN_FILENO) == 0 {
             eventName = nil
         }
 
+        if lowerAgent == "claude", isClaudeQuestion(json) {
+            eventName = "needs_input"
+            isQuestion = true
+        }
+
         if includeContext {
             if projectName == nil {
                 if let cwd = json["cwd"] as? String, !cwd.isEmpty {
@@ -392,6 +405,7 @@ guard let finalEvent = eventName, !finalEvent.isEmpty else {
 
 var payload: [String: Any] = ["agent": agent.lowercased(), "event": finalEvent, "session": sessionID]
 if dryRun { payload["dry_run"] = true }
+if isQuestion { payload["question"] = true }
 if let sr = simRoute { payload["sim_route"] = sr }
 if let srp = simRoutePost { payload["sim_route_post"] = srp }
 if let proj = projectName, !proj.isEmpty { payload["project"] = String(proj.prefix(40)) }

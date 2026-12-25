@@ -1082,6 +1082,30 @@ def main() -> None:
             for suppressed_sid in ("sub-1", "cancel-1", "bg-1", "cl-bg-mapped", "cl-bg-override"):
                 assert not any(r.get("session") == suppressed_sid for r in rows), f"Suppressed event leaked: {suppressed_sid}"
 
+            # 3.12a0 Claude fires PreToolUse + PermissionRequest for one question, then a tool-less Notification ~6 s later.
+            ask_pre = ({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}, "needs_input")
+            ask_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion"}, "permission_prompt")
+            ask_note = ({"hook_event_name": "Notification", "notification_type": "permission_prompt"}, None)
+            bash_perm = ({"hook_event_name": "PermissionRequest", "tool_name": "Bash"}, "permission_prompt")
+            for sid, steps, explicit, expected in (
+                ("q-flags", (ask_pre, ask_perm, ask_note), True, ["needs_input"]),
+                ("q-mapped", (ask_pre, ask_perm, ask_note), False, ["needs_input"]),
+                ("q-reversed", (ask_perm, ask_pre, ask_note), True, ["needs_input"]),
+                ("q-after-perm", (bash_perm, ask_pre, ask_perm), True, ["permission_prompt", "needs_input"]),
+            ):
+                for step_payload, step_event in steps:
+                    subprocess.run(
+                        [str(HOOK_BIN), "--agent", "claude", "--sock", sock, "--sim-route", "airpods_ok", "--dry-run", *(["--event", step_event] if explicit and step_event else [])],
+                        input=json.dumps({"session_id": sid, **step_payload}).encode(), check=True,
+                    )
+                q_rows = wait_for_log(
+                    log_path,
+                    lambda rs: sum(r.get("session") == sid and r.get("action") in ("dry_run_play", "dedup_dropped") for r in rs) == len(steps),
+                    desc=f"question alerts settle ({sid})",
+                )
+                q_played = sorted(r["ev"] for r in q_rows if r.get("session") == sid and r.get("action") == "dry_run_play")
+                assert q_played == sorted(expected), f"{sid}: expected {expected}, played {q_played}"
+
             # 3.12a VOICE_NOTIFY_SUMMARY=1 mutes only what the summary mod announces itself.
             summary_env = {**os.environ, "VOICE_NOTIFY_SUMMARY": "1"}
             for sid, payload, flags in (
