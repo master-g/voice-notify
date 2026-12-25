@@ -11,7 +11,7 @@
 ## Navigation
 
 - Start with [README.md](./README.md).
-- Realtime synthesis work is on hold in favor of pre-generated clips. Read [docs/research/realtime-tts.md](./docs/research/realtime-tts.md) (results, reopen conditions) before extending it.
+- Realtime synthesis work is on hold in favor of pre-generated clips. Read [docs/research/realtime-tts.md](./docs/research/realtime-tts.md) (results, reopen conditions) before extending it, and [docs/research/voice-cloning-eval.md](./docs/research/voice-cloning-eval.md) for the Irodori RF 24-step vs LoRA/GPT-SoVITS evaluation and Colab offline pool generation ledger.
 - Swift sources: `src/voice_notifyd.swift` (daemon, CoreAudio route gate, in-memory `AVAudioPlayer` + mid-playback watchdog, priority queue/dedup, runtime TTS client) and `src/voice_notify_hook.swift` (80 ms UDS hook client and Claude/`agy`/Codex event mapping).
 - TypeScript agent extensions: `integrations/pi-voice-notify.ts` (Pi in-process UDS extension) and `integrations/omp-voice-notify.ts` (OMP in-process UDS extension). `integrations/claude-voice-summary/` is a Claude Code mod (Haiku summary -> `voice-notify-hook --text`); it mutes the matching settings hooks with `VOICE_NOTIFY_SUMMARY=1`. Keep one synthesis per summary: per-sentence synthesis was rejected in listening tests for audible seams.
 - Python scripts: `scripts/tts_worker.py` (runtime Japanese TTS UDS worker), `scripts/generate_cache.py` (immutable generation-directory cache publisher), `scripts/check_sockets.py` (socket type/owner/`0600` + ping health check), `scripts/render_plist.py` (XML-safe `plistlib` template renderer), and `scripts/verify_daemon.py` (full regression suite).
