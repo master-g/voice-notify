@@ -209,8 +209,18 @@ def check_worker_and_generator_unit() -> None:
     worker_mod = load_module("tts_worker", WORKER_PY)
     gen_mod = load_module("generate_cache", GEN_CACHE_PY)
 
-    # 0c. Inline v5 tag injection defense + voice config + phrase contracts
+    # 0c. Inline v5 tag injection defense (incl. NFKC fullwidth tags & derived banned styles) + voice config + phrase contracts
     assert worker_mod.sanitize_fragment("[whisper]hello<soft>world</soft>[male]") == "helloworld"
+    assert worker_mod.sanitize_fragment("テスト［whisper］と＜laugh＞です") == "テストとです"
+    assert worker_mod.BANNED_STYLE_RE.search("speaking softly and whispering") is not None
+    with tempfile.TemporaryDirectory(prefix="vn-volsym-") as td_sym:
+        sym_link = Path(td_sym) / "vn"
+        sym_link.symlink_to("/Volumes/__nonexistent_vn_vol__/data")
+        try:
+            worker_mod.ensure_volume_mounted(sym_link / "cache")
+            raise AssertionError("Symlink into unmounted /Volumes path must raise FileNotFoundError")
+        except FileNotFoundError:
+            pass
     builtin_cfg = worker_mod.builtin_voice_config()
     assert builtin_cfg.default_voice == "default"
     assert "alt" in builtin_cfg.voices
@@ -874,6 +884,7 @@ def check_real_tts_worker_ipc() -> None:
                 time.sleep(0.05)
             assert sock.exists(), "Real tts_worker.py socket did not appear"
             assert (os.stat(sock).st_mode & 0o777) == 0o600, "Real tts.sock must be 0600"
+            assert (os.stat(base).st_mode & 0o777) == 0o700, "tts_worker base_dir must be 0700"
 
             pong = send_uds(str(sock), {"op": "ping"})
             assert pong["status"] == "ok" and pong["loaded"] is False and pong["default_voice"] == "default", pong
@@ -895,6 +906,8 @@ def check_real_tts_worker_ipc() -> None:
                 b'{"op":"exec"}\n',
                 b'{"op":"synthesize","voice":"evil_voice"}\n',
                 b'{"op":"synthesize","style":"whisper male"}\n',
+                b'{"op":"synthesize","style":"whispering tone"}\n',
+                b'{"op":"synthesize","text":"[whisper] <sigh>"}\n',
                 b'{"op":"synthesize","duration_scale":9.5}\n',
                 b'{"op":"synthesize","duration_scale":true}\n',
                 b'{"op":"synthesize","seed":"abc"}\n',
@@ -1020,6 +1033,27 @@ def check_prod_daemon_security_and_locks() -> None:
                 desc="sim_route_rejected logs",
             )
             assert not any(r.get("action") in ("played", "dry_run_play") for r in rows)
+            assert (os.stat(base).st_mode & 0o777) == 0o700, "daemon base_dir must be 0700"
+
+            # POSIX log writer must re-tighten 0644 daemon.jsonl back to 0600 on next write
+            os.chmod(log_path, 0o644)
+            assert send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-perm", "sim_route": "airpods_ok"})["status"] == "sim_route_disabled"
+            wait_for_log(
+                log_path,
+                lambda rs: sum(1 for r in rs if r.get("action") == "sim_route_rejected") >= 3,
+                desc="sim_route_rejected tighten log perms",
+            )
+            assert (os.stat(log_path).st_mode & 0o777) == 0o600, "daemon.jsonl must be tightened back to 0600 on write"
+
+            # Symlinked daemon.jsonl must be ignored via O_NOFOLLOW without modifying target or crashing daemon
+            outside_target = base / "outside_target.txt"
+            outside_target.write_text("UNTOUCHED", encoding="utf-8")
+            log_path.unlink()
+            log_path.symlink_to(outside_target)
+            assert send_uds(str(sock), {"agent": "claude", "event": "stop", "session": "h1-sym", "sim_route": "airpods_ok"})["status"] == "sim_route_disabled"
+            time.sleep(0.15)
+            assert outside_target.read_text("utf-8") == "UNTOUCHED", "Daemon followed symlinked daemon.jsonl!"
+            assert send_uds(str(sock), {"agent": "claude", "event": "ping"})["status"] == "ok", "Daemon crashed on symlinked daemon.jsonl!"
 
             dup = subprocess.run(
                 [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts"],

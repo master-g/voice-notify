@@ -643,21 +643,49 @@ final class VoiceNotifyDaemon {
         obj["ts"] = isoFormatter.string(from: Date())
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
               let line = String(data: data, encoding: .utf8) else { return }
-        let url = URL(fileURLWithPath: logPath)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
-           let sz = attrs[.size] as? UInt64, sz >= maxLogBytes {
-            let rotated = logPath + ".1"
-            try? FileManager.default.removeItem(atPath: rotated)
-            try? FileManager.default.moveItem(atPath: logPath, toPath: rotated)
+        let logsDir = (logPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(
+            atPath: logsDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        _ = chmod(logsDir, 0o700)
+
+        var st = stat()
+        if lstat(logPath, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                return
+            }
+            if UInt64(max(0, st.st_size)) >= maxLogBytes {
+                let rotated = logPath + ".1"
+                var rotSt = stat()
+                if lstat(rotated, &rotSt) == 0 && (rotSt.st_mode & S_IFMT) == S_IFLNK {
+                    return
+                }
+                _ = unlink(rotated)
+                _ = rename(logPath, rotated)
+            }
         }
-        if let fh = try? FileHandle(forWritingTo: url) {
-            fh.seekToEndOfFile()
-            fh.write((line + "\n").data(using: .utf8)!)
-            try? fh.close()
-        } else {
-            // Session IDs and device names are private: owner-only, like cache/runtime/index.json.
-            FileManager.default.createFile(atPath: logPath, contents: Data((line + "\n").utf8), attributes: [.posixPermissions: 0o600])
+
+        // Session IDs and device names are private: owner-only POSIX write avoids ObjC I/O exceptions on ENOSPC/EIO.
+        let fd = open(logPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        _ = fchmod(fd, 0o600)
+
+        let bytes = Array((line + "\n").utf8)
+        bytes.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let n = Darwin.write(fd, basePtr.advanced(by: offset), bytes.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if n == 0 { break }
+                offset += n
+            }
         }
     }
 
@@ -1311,7 +1339,7 @@ final class VoiceNotifyDaemon {
     }
 
     private func acquireInstanceLock() throws {
-        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to open lock file: \(lockPath)"])
         }
@@ -1331,11 +1359,29 @@ final class VoiceNotifyDaemon {
     func start() throws {
         installSignalHandlers()
         try ensureVolumeMounted(for: baseDir)
-        try FileManager.default.createDirectory(atPath: baseDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            atPath: baseDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        var bst = stat()
+        guard lstat(baseDir, &bst) == 0,
+              (bst.st_mode & S_IFMT) == S_IFDIR,
+              bst.st_uid == getuid() else {
+            throw NSError(domain: "voice-notifyd", code: Int(EACCES), userInfo: [NSLocalizedDescriptionKey: "Invalid or unsafe base directory: \(baseDir)"])
+        }
+        guard chmod(baseDir, 0o700) == 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "chmod(0700) failed on base directory: \(baseDir)"])
+        }
         try acquireInstanceLock()
         defer { cleanupSocketAndLock() }
 
-        for path in [logPath, logPath + ".1"] { chmod(path, 0o600) } // tighten logs from older versions
+        for path in [logPath, logPath + ".1"] {
+            var lst = stat()
+            if lstat(path, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFREG {
+                _ = chmod(path, 0o600) // tighten logs from older versions without following symlinks
+            }
+        }
         loadManifestIfNeeded(force: true)
         _ = checkRoute() // Warm up CoreAudio handle before accepting connections
         try safeUnlinkSocketIfMatch(path: sockPath, expectedDev: nil, expectedIno: nil)
@@ -1356,13 +1402,19 @@ final class VoiceNotifyDaemon {
             }
         }
         let len = socklen_t(MemoryLayout<sockaddr_un>.size)
-        let rcBind = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(serverFD, $0, len) }
-        }
+        let rcBind: Int32 = {
+            let oldMask = umask(0o077)
+            defer { _ = umask(oldMask) }
+            return withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(serverFD, $0, len) }
+            }
+        }()
         guard rcBind == 0 else {
             throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "bind() failed"])
         }
-        chmod(sockPath, 0o600)
+        guard chmod(sockPath, 0o600) == 0 else {
+            throw NSError(domain: "voice-notifyd", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "chmod(0600) failed on socket: \(sockPath)"])
+        }
         var st = stat()
         if lstat(sockPath, &st) == 0 {
             boundSockDev = st.st_dev

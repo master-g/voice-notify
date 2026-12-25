@@ -29,6 +29,7 @@ import socket
 import stat
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ MLX_SYNTH_MODULES = ("librosa", "numpy", "soundfile", "mlx_audio")
 # Unbounded, MLX's buffer cache keeps 3+ GB resident between clips.
 MLX_CACHE_LIMIT_BYTES = 256 * 1024 * 1024
 ALLOWED_OPS = {"ping", "unload", "synthesize"}
-BANNED_STYLE_RE = re.compile(r"\b(?:whisper|quiet|soft|male|gentle)\b", re.IGNORECASE)
+BANNED_STYLE_RE = re.compile(r"\b(?:whisper\w*|quiet\w*|soft\w*|male\w*|gentl\w*)\b", re.IGNORECASE)
 
 DEFAULT_STYLE_CAPTION = "Clear, natural, fluent, polite young female announcer tone."
 ALT_STYLE_CAPTION = "Bright, polite, cheerful young female announcer tone."
@@ -487,21 +488,45 @@ TOOL_LABELS_JA = {
 }
 
 
-def ensure_volume_mounted(path: Path) -> None:
-    resolved = Path(os.path.normpath(str(path)))
+def _check_volumes_path(resolved: Path) -> None:
     parts = resolved.parts
     if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
         vol_root = Path("/Volumes") / parts[2]
         # Verify real active mount point (not a stale empty folder under /Volumes/).
-        if not os.path.ismount(str(vol_root)):
+        if os.path.islink(str(vol_root)):
+            if not os.path.exists(str(vol_root)):
+                raise FileNotFoundError(f"Volume not mounted: {vol_root}")
+        elif not os.path.ismount(str(vol_root)):
             raise FileNotFoundError(f"Volume not mounted: {vol_root}")
+
+
+def ensure_volume_mounted(path: Path) -> None:
+    p = Path(os.path.abspath(os.path.expanduser(str(path))))
+    _check_volumes_path(p)
+    if p.parts[:2] != ("/", "Volumes"):
+        anc = p
+        while True:
+            if anc.exists() or anc.is_symlink():
+                real_anc = Path(os.path.realpath(str(anc)))
+                if real_anc != anc:
+                    _check_volumes_path(real_anc)
+                break
+            if anc.parent == anc:
+                break
+            anc = anc.parent
 
 
 def sanitize_fragment(value: str | None, max_len: int = 32) -> str:
     if not value:
         return ""
+    # Normalize fullwidth/compatibility forms (e.g. ［...］, ＜...＞) before stripping inline control tags.
+    normed = unicodedata.normalize("NFKC", value)
+    normed = "".join(
+        ch for ch in normed
+        if ch in ("\t", "\n", "\r", " ") or unicodedata.category(ch) not in ("Cc", "Cf")
+    )
     # Strip Irodori v5 inline control tags ([...] and <...>) plus stray brackets and control chars.
-    cleaned = re.sub(r"\[[^\]]*\]", "", value)
+    cleaned = re.sub(r"\[[^\]]*\]", "", normed)
     cleaned = re.sub(r"<[^>]*>", "", cleaned)
     cleaned = re.sub(r"[\x00-\x1f\x7f<>\[\]]", "", cleaned).strip()
     cleaned = re.sub(r"[-_/]+", " ", cleaned)
@@ -947,6 +972,9 @@ class TTSWorker:
         import mlx.core as mx
 
         path = self._ref_latent_path(ref_wav)
+        tmp = path.with_suffix(".tmp")
+        if path.is_symlink() or tmp.is_symlink():
+            raise RuntimeError(f"Refusing to access symlinked reference latent: {path}")
         try:
             return mx.array(self._np.load(path, allow_pickle=False))
         except (OSError, ValueError, EOFError):
@@ -960,8 +988,10 @@ class TTSWorker:
         )
         arr = self._np.array(latent.astype(mx.float32))
         ensure_volume_mounted(self.cache_dir)
-        tmp = path.with_suffix(".tmp")
-        with tmp.open("wb") as f:
+        if path.is_symlink() or tmp.is_symlink():
+            raise RuntimeError(f"Refusing to overwrite symlinked reference latent: {path}")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
             self._np.save(f, arr)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
@@ -1122,6 +1152,10 @@ class TTSWorker:
         parsed, err = self._validate_synth_request(req)
         if err or parsed is None:
             return {"status": "bad_request", "error": err or "invalid_request"}
+
+        raw_text = parsed["text"]
+        if raw_text is not None and raw_text.strip() != "" and sanitize_fragment(raw_text, max_len=MAX_TEXT_CHARS) == "":
+            return {"status": "bad_request", "error": "empty_text"}
 
         agent = parsed["agent"]
         event = parsed["event"]
@@ -1378,7 +1412,7 @@ class TTSWorker:
         return False
 
     def _acquire_instance_lock(self) -> None:
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
         os.fchmod(fd, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1402,6 +1436,10 @@ class TTSWorker:
     def serve(self) -> None:
         ensure_volume_mounted(self.base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        bst = os.lstat(self.base_dir)
+        if not stat.S_ISDIR(bst.st_mode) or bst.st_uid != os.getuid():
+            raise RuntimeError(f"Invalid or unsafe base_dir: {self.base_dir}")
+        os.chmod(self.base_dir, 0o700)
         # HIGH-02: Acquire single-instance flock BEFORE touching cache/runtime/index.json or preloading MPS.
         self._acquire_instance_lock()
 
@@ -1410,7 +1448,11 @@ class TTSWorker:
             self._init_storage_and_preload()
             _safe_unlink_socket(self.sock_path)
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            srv.bind(str(self.sock_path))
+            old_umask = os.umask(0o077)
+            try:
+                srv.bind(str(self.sock_path))
+            finally:
+                os.umask(old_umask)
             os.chmod(self.sock_path, 0o600)
             st = os.lstat(self.sock_path)
             self._bound_sock_id = (st.st_dev, st.st_ino)

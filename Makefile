@@ -2,6 +2,7 @@
 
 -include local.mk
 
+UID_NUM := $(shell id -u)
 REPO_DIR := $(CURDIR)
 PREFIX ?= $(HOME)/.local/bin
 BASE_DIR ?= $(HOME)/Library/Application Support/voice-notify
@@ -9,7 +10,7 @@ PLIST := $(HOME)/Library/LaunchAgents/com.local.voice-notify.plist
 TTS_PLIST := $(HOME)/Library/LaunchAgents/com.local.voice-notify-tts.plist
 STAGED_PLIST := build/com.local.voice-notify.plist
 STAGED_TTS_PLIST := build/com.local.voice-notify-tts.plist
-WORKER_BASE ?= /tmp/voice-notify-dev
+WORKER_BASE ?= /tmp/voice-notify-dev-$(UID_NUM)
 VENV_PY ?= python3
 TTS_MODEL ?= auto
 TTS_CODEC ?= $(BASE_DIR)/models/Semantic-DACVAE-Japanese-32dim/weights.pth
@@ -23,13 +24,13 @@ RUNTIME_TTS ?= 1
 RUNTIME_TTS_CLEAN := $(strip $(RUNTIME_TTS))
 SOCKET_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--no-tts)
 DAEMON_PLIST_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--append-program-arg=--no-tts)
-SWIFT_CACHE ?= /tmp/swift-module-cache
+SWIFT_CACHE ?= /tmp/swift-module-cache-$(UID_NUM)
 
 help: ## Show available make targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
 check-mount: ## Verify external /Volumes/<name> mount point before writing (no-op for internal paths)
-	@python3 -c 'import os, pathlib, sys; p = pathlib.Path(os.path.normpath(sys.argv[1])); parts = p.parts; vol = pathlib.Path("/Volumes") / parts[2] if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes" else None; sys.exit(0 if (vol is None or os.path.ismount(str(vol))) else 1)' "$(BASE_DIR)" || { \
+	@python3 -c 'import pathlib, sys; sys.path.insert(0, "scripts"); from tts_worker import ensure_volume_mounted; ensure_volume_mounted(pathlib.Path(sys.argv[1]))' "$(BASE_DIR)" || { \
 		echo "[ERROR] External volume for BASE_DIR is not mounted: $(BASE_DIR)" >&2; \
 		exit 1; \
 	}
