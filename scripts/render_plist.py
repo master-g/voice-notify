@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import plistlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,13 @@ def substitute(obj: Any, mapping: dict[str, str], matched_keys: set[str] | None 
     return _substitute_walk(obj, mapping, pattern, matched, unreplaced)
 
 
-def render_plist(template_path: Path, output_path: Path, mapping: dict[str, str]) -> None:
+def render_plist(
+    template_path: Path,
+    output_path: Path,
+    mapping: dict[str, str],
+    *,
+    append_program_args: Sequence[str] = (),
+) -> None:
     pattern = _compile_pattern(mapping)
     with template_path.open("rb") as f:
         data = plistlib.load(f)
@@ -75,6 +82,10 @@ def render_plist(template_path: Path, output_path: Path, mapping: dict[str, str]
     unused = set(mapping.keys()) - matched_keys
     if unused:
         raise ValueError(f"Unused placeholder key(s) for {template_path}: {', '.join(sorted(unused))}")
+    if append_program_args:
+        if not isinstance(rendered, dict) or not isinstance(rendered.get("ProgramArguments"), list):
+            raise ValueError(f"Template {template_path} has no list ProgramArguments for --append-program-arg")
+        rendered["ProgramArguments"].extend(str(a) for a in append_program_args)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("wb") as f:
         plistlib.dump(rendered, f, fmt=plistlib.FMT_XML, sort_keys=False)
@@ -82,6 +93,12 @@ def render_plist(template_path: Path, output_path: Path, mapping: dict[str, str]
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Render a .plist template safely with plistlib")
+    p.add_argument(
+        "--append-program-arg",
+        action="append",
+        default=[],
+        help="Append an argument to ProgramArguments (use --append-program-arg=--flag for values starting with '-')",
+    )
     p.add_argument("template", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("pairs", nargs="+", help="PLACEHOLDER=VALUE pairs")
@@ -94,7 +111,7 @@ def main() -> None:
         k, v = pair.split("=", 1)
         mapping[k] = v
 
-    render_plist(args.template, args.output, mapping)
+    render_plist(args.template, args.output, mapping, append_program_args=args.append_program_arg)
 
 
 if __name__ == "__main__":

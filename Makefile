@@ -20,7 +20,9 @@ HF_HOME ?= $(HOME)/.cache/huggingface
 IDLE_UNLOAD ?= 600
 # 0 = static clips only: the runtime TTS LaunchAgent is not started or health-checked.
 RUNTIME_TTS ?= 1
-SOCKET_ARGS := $(if $(filter 0,$(RUNTIME_TTS)),--no-tts)
+RUNTIME_TTS_CLEAN := $(strip $(RUNTIME_TTS))
+SOCKET_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--no-tts)
+DAEMON_PLIST_ARGS := $(if $(filter 0,$(RUNTIME_TTS_CLEAN)),--append-program-arg=--no-tts)
 SWIFT_CACHE ?= /tmp/swift-module-cache
 
 help: ## Show available make targets
@@ -56,11 +58,11 @@ install-voice-summary: ## Enable spoken summaries in new Claude Code sessions (s
 
 worker: ## Run runtime Japanese TTS worker in foreground (isolated WORKER_BASE=/tmp/voice-notify-dev by default)
 	@if [ -z "$$VOICE_NOTIFY_VOICES_CONFIG" ] && [ -f "$(BASE_DIR)/voices.json" ]; then export VOICE_NOTIFY_VOICES_CONFIG="$(BASE_DIR)/voices.json"; fi; \
-	if [ -z "$$VOICE_NOTIFY_MODEL" ]; then export VOICE_NOTIFY_MODEL="$(BASE_DIR)/models/Irodori-TTS-v5-Small-MF/model.safetensors"; fi; \
+	if [ -z "$$VOICE_NOTIFY_MODEL" ] && [ -f "$(BASE_DIR)/models/Irodori-TTS-v5-Small-MF/model.safetensors" ]; then export VOICE_NOTIFY_MODEL="$(BASE_DIR)/models/Irodori-TTS-v5-Small-MF/model.safetensors"; fi; \
 	HF_HOME="$(HF_HOME)" "$(WORKER_VENV_PY)" scripts/tts_worker.py --base-dir "$(WORKER_BASE)" --model "$(WORKER_MODEL)" --codec "$(TTS_CODEC)" --idle-unload-sec "$(IDLE_UNLOAD)"
 
 install-agent: check-mount build ## Stage & validate plists offline first, then swap binaries/LaunchAgents and verify sockets
-	python3 scripts/render_plist.py config/com.local.voice-notify.plist.template "$(STAGED_PLIST)" \
+	python3 scripts/render_plist.py $(DAEMON_PLIST_ARGS) config/com.local.voice-notify.plist.template "$(STAGED_PLIST)" \
 		"__PREFIX__=$(PREFIX)" "__BASE_DIR__=$(BASE_DIR)" "__HOME__=$(HOME)"
 	python3 scripts/render_plist.py config/com.local.voice-notify-tts.plist.template "$(STAGED_TTS_PLIST)" \
 		"__VENV_PY__=$(WORKER_VENV_PY)" "__REPO_DIR__=$(REPO_DIR)" "__BASE_DIR__=$(BASE_DIR)" \
@@ -81,10 +83,14 @@ install-agent: check-mount build ## Stage & validate plists offline first, then 
 	rm -f "$(PREFIX)/voice-notifyd" "$(PREFIX)/voice-notify-hook"
 	install -m 0755 build/voice-notifyd build/voice-notify-hook "$(PREFIX)/"
 	cp "$(STAGED_PLIST)" "$(PLIST)"
-ifneq ($(RUNTIME_TTS),0)
+ifneq ($(RUNTIME_TTS_CLEAN),0)
 	cp "$(STAGED_TTS_PLIST)" "$(TTS_PLIST)"
 	launchctl enable gui/$$(id -u)/com.local.voice-notify-tts
 	launchctl bootstrap gui/$$(id -u) "$(TTS_PLIST)"
+else
+	-launchctl disable gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null || true
+	rm -f "$(TTS_PLIST)"
+	python3 -c 'import os, stat, sys; p = sys.argv[1]; st = os.lstat(p) if os.path.lexists(p) else None; os.unlink(p) if (st and stat.S_ISSOCK(st.st_mode)) else None' "$(BASE_DIR)/tts.sock"
 endif
 	launchctl bootstrap gui/$$(id -u) "$(PLIST)"
 	python3 scripts/check_sockets.py --base-dir "$(BASE_DIR)" --wait 6.0 $(SOCKET_ARGS)
@@ -92,9 +98,10 @@ endif
 disable-tts: ## Stop only the runtime TTS LaunchAgent, also after login (set RUNTIME_TTS := 0 in local.mk too)
 	launchctl disable gui/$$(id -u)/com.local.voice-notify-tts
 	-launchctl bootout gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null || true
+	python3 -c 'import os, stat, sys; p = sys.argv[1]; st = os.lstat(p) if os.path.lexists(p) else None; os.unlink(p) if (st and stat.S_ISSOCK(st.st_mode)) else None' "$(BASE_DIR)/tts.sock"
 
 restart: ## Restart the enabled LaunchAgents
-ifneq ($(RUNTIME_TTS),0)
+ifneq ($(RUNTIME_TTS_CLEAN),0)
 	launchctl kickstart -k gui/$$(id -u)/com.local.voice-notify-tts
 endif
 	launchctl kickstart -k gui/$$(id -u)/com.local.voice-notify
@@ -114,7 +121,7 @@ status: ## Show LaunchAgent status, live CoreAudio route gate, and verify 0600 s
 	echo "=== voice-notify-tts ==="; \
 	if out=$$(launchctl print gui/$$(id -u)/com.local.voice-notify-tts 2>/dev/null); then \
 		printf '%s\n' "$$out" | head -n 15; \
-	elif [ "$(RUNTIME_TTS)" = 0 ]; then \
+	elif [ "$(RUNTIME_TTS_CLEAN)" = "0" ]; then \
 		echo "disabled (RUNTIME_TTS=0)"; \
 	else \
 		echo "not loaded"; rc=1; \

@@ -319,6 +319,32 @@ def check_worker_and_generator_unit() -> None:
         except ValueError:
             pass
 
+        cli_plist = Path(td) / "cli_notts.plist"
+        subprocess.check_call(
+            [
+                sys.executable,
+                str(RENDER_PLIST_PY),
+                "--append-program-arg=--no-tts",
+                str(REPO / "config" / "com.local.voice-notify.plist.template"),
+                str(cli_plist),
+                "__PREFIX__=/opt/bin",
+                "__BASE_DIR__=/tmp/vn",
+                "__HOME__=/Users/demo",
+            ]
+        )
+        subprocess.check_call(["plutil", "-lint", str(cli_plist)], stdout=subprocess.DEVNULL)
+        cli_loaded = plistlib.loads(cli_plist.read_bytes())
+        assert cli_loaded["ProgramArguments"][-1] == "--no-tts", cli_loaded
+
+    make_off = subprocess.check_output(["make", "-n", "-C", str(REPO), "install-agent", "RUNTIME_TTS=0 "], text=True)
+    assert "--append-program-arg=--no-tts" in make_off, make_off
+    assert "launchctl disable" in make_off, make_off
+    assert "com.local.voice-notify-tts.plist" in make_off, make_off
+
+    make_on = subprocess.check_output(["make", "-n", "-C", str(REPO), "install-agent", "RUNTIME_TTS=1"], text=True)
+    assert "launchctl enable" in make_on, make_on
+    assert "--append-program-arg=--no-tts" not in make_on, make_on
+
     # Cache key varies with codec_id, ref_wav, and duration_scale
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         f.write(b"1234")
@@ -640,6 +666,51 @@ def check_real_tts_worker_ipc() -> None:
             assert check_mod.check_one("tts", sock, {"op": "ping"}, wait_sec=0.0) is False, "check_sockets must reject 0644 socket!"
             os.chmod(sock, 0o600)
             assert check_mod.check_one("tts", sock, {"op": "ping"}, wait_sec=0.0) is True, "check_sockets must accept 0600 healthy socket!"
+
+            # Hardened check_sockets: missing synth_problems never raises KeyError, and --no-tts warns on stale tts.sock
+            with tempfile.TemporaryDirectory(prefix="vn-cs-") as cs_td:
+                cs_base = Path(cs_td)
+                mock_tts_sock = cs_base / "mock_tts.sock"
+                mock_notify_sock = cs_base / "notify.sock"
+                (cs_base / "tts.sock").write_text("stale", encoding="utf-8")
+
+                def _serve_once(sock_file: Path, reply_bytes: bytes) -> tuple[socket.socket, threading.Thread]:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.bind(str(sock_file))
+                    os.chmod(sock_file, 0o600)
+                    s.listen(2)
+                    s.settimeout(3.0)
+
+                    def _run() -> None:
+                        try:
+                            conn, _ = s.accept()
+                            with conn:
+                                conn.settimeout(2.0)
+                                _ = conn.recv(4096)
+                                conn.sendall(reply_bytes)
+                        except OSError:
+                            pass
+                        finally:
+                            s.close()
+
+                    t = threading.Thread(target=_run, daemon=True)
+                    t.start()
+                    return s, t
+
+                _s1, t1 = _serve_once(mock_tts_sock, b'{"status":"ok","synth_ready":false}\n')
+                assert check_mod.check_one("tts", mock_tts_sock, {"op": "ping"}, wait_sec=0.0) is True
+                t1.join(timeout=2.0)
+
+                _s2, t2 = _serve_once(mock_notify_sock, b'{"status":"ok"}\n')
+                cs_res = subprocess.run(
+                    [sys.executable, str(CHECK_SOCKS_PY), "--base-dir", str(cs_base), "--no-tts"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                t2.join(timeout=2.0)
+                assert cs_res.returncode == 0, cs_res.stderr
+                assert "[WARN] tts: --no-tts" in cs_res.stderr, cs_res.stderr
         finally:
             proc.terminate()
             proc.wait(timeout=3)
