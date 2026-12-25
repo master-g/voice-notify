@@ -12,6 +12,18 @@ These four throwaway Rust prototypes produced the measurements recorded in [wind
 - `verify_pipe_sddl.py`: reads back the actual kernel DACL SDDL from a live Named Pipe via Win32 `GetSecurityInfo`.
 - `results/`: redacted measurement outputs captured on Windows 10.0.26300 (12 logical cores).
 
+## Known limits
+
+Read these before you reuse a number or copy code from a prototype:
+
+- The test machine had no active microphone and no headphones. `audio-probe` never observed a busy microphone, and it ignores some session and registry read errors.
+- `playback-probe` stops on a signal from its own thread, not on a real device change. It measures the direct WASAPI and `cpal` stop latencies between different points, so do not compute a ratio from them. It renders silence only.
+- `hook-spike` and `ipc-probe` use blocking pipe I/O. A server that accepts a connection and never replies blocks the hook forever.
+- The pipe DACL was read back under the built-in Administrator account (`LA`). That output is not saved in `results/`.
+- `Cargo.lock` is ignored, so a rebuild can resolve newer dependency versions.
+
+The Phase 0 section of [the plan](../windows-rust-plan.md) lists the experiments that close these gaps.
+
 ## Reproduce on Windows
 
 ```powershell
