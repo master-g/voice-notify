@@ -12,6 +12,19 @@ interface PiLikeAPI {
 
 const SEND_TIMEOUT_MS = 80
 const AGENT_NAME = "pi"
+const MAX_TERN_PANE_ID = 9007199254740991n
+
+function normalizeTernPane(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed || !/^(0|[1-9]\d*)$/.test(trimmed)) return undefined
+  try {
+    const val = BigInt(trimmed)
+    if (val < 0n || val > MAX_TERN_PANE_ID) return undefined
+    return trimmed
+  } catch {
+    return undefined
+  }
+}
 const QUESTION_TOOLS = new Set([
   "ask_user",
   "ask_user_question",
@@ -59,6 +72,12 @@ function sendToDaemon(payload: Record<string, unknown>): void {
   const sim = process.env.VOICE_NOTIFY_SIM_ROUTE?.trim()
   if (sim && (process.env.VOICE_NOTIFY_ALLOW_SIM === "1" || process.env.VOICE_NOTIFY_DRY_RUN === "1")) {
     enriched.sim_route = sim
+  }
+  const ternPane = normalizeTernPane(process.env.TERN_PANE)
+  if (ternPane !== undefined) {
+    enriched.tern_pane = ternPane
+    const termProgram = process.env.TERM_PROGRAM?.trim()
+    if (termProgram) enriched.term_program = termProgram
   }
 
   const line = JSON.stringify(enriched) + "\n"

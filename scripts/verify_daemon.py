@@ -1663,10 +1663,12 @@ def check_control_channel_and_bridge() -> None:
                 assert send_uds(sock, {"event": "ping"})["lease_active"] is True
 
                 # 1-byte and split-UTF-8 framing over the active control channel
+                # Use tern_test here because the coalesced lease_update above set muted=True
+                # and pane_lifecycle immediately follows on the same pane.
                 utf8_emit = {
                     "op": "emit",
                     "event_id": "ev-utf8-1",
-                    "source": "tern_native",
+                    "source": "tern_test",
                     "agent": "claude",
                     "event": "stop",
                     "session": "utf8-s1",
@@ -2093,6 +2095,795 @@ def check_control_channel_and_bridge() -> None:
             proc.wait(timeout=3)
 
 
+class CaptureUDSServer:
+    """Minimal 0600 UDS server that captures every JSONL payload sent by hooks/extensions."""
+
+    def __init__(self, sock_path: Path):
+        self.sock_path = sock_path
+        self.running = True
+        self.payloads: list[dict] = []
+        self._lock = threading.Lock()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if sock_path.exists():
+            sock_path.unlink()
+        self._srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        self._srv.listen(32)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while self.running:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.settimeout(0.5)
+                    buf = bytearray()
+                    while len(buf) < 16_384:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        buf.extend(part)
+                        if b"\n" in part:
+                            break
+                    line = buf.decode("utf-8", errors="replace").strip()
+                    if line:
+                        with self._lock:
+                            self.payloads.append(json.loads(line))
+                    conn.sendall(b'{"status":"enqueued"}\n')
+                except OSError:
+                    pass
+
+    def take_all(self) -> list[dict]:
+        with self._lock:
+            out = list(self.payloads)
+            self.payloads.clear()
+            return out
+
+    def close(self) -> None:
+        self.running = False
+        self._srv.close()
+        self._thread.join(timeout=2.0)
+        if self.sock_path.exists():
+            self.sock_path.unlink()
+
+
+def check_hook_tern_pane_tagging() -> None:
+    """Ticket 02 Slice 1: Swift Hook + OMP/Pi TS extensions canonical [0, 2^53 - 1] tern_pane & term_program tagging."""
+    with tempfile.TemporaryDirectory(prefix="vn-t02-hook-") as td:
+        sock_path = Path(td) / "notify.sock"
+        cap = CaptureUDSServer(sock_path)
+        try:
+            # Warm up hook binary
+            subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "claude", "--event", "stop", "--sock", str(Path(td) / "missing.sock")],
+                input=b"{}",
+            )
+
+            valid_cases = [
+                ("0", "tern", "0", "tern"),
+                ("  42  ", "tern", "42", "tern"),
+                ("2220498092049", "tern", "2220498092049", "tern"),
+                ("9007199254740991", "tern", "9007199254740991", "tern"),  # 2^53 - 1 exact upper bound
+                ("77", "", "77", None),  # valid tern_pane without TERM_PROGRAM omits term_program
+            ]
+            for idx, (raw_pane, raw_tp, exp_pane, exp_tp) in enumerate(valid_cases):
+                env = dict(os.environ)
+                env["TERN_PANE"] = raw_pane
+                if raw_tp:
+                    env["TERM_PROGRAM"] = raw_tp
+                else:
+                    env.pop("TERM_PROGRAM", None)
+                t0 = time.perf_counter()
+                rc = subprocess.run(
+                    [
+                        str(HOOK_BIN),
+                        "--agent", "claude",
+                        "--event", "permission_prompt",
+                        "--project", "myproj",
+                        "--text", "hello",
+                        "--include-context",
+                        "--sock", str(sock_path),
+                    ],
+                    input=json.dumps({"session_id": f"sv-ok-{idx}", "tool_name": "Bash"}).encode("utf-8"),
+                    env=env,
+                    capture_output=True,
+                )
+                ms = (time.perf_counter() - t0) * 1000.0
+                assert rc.returncode == 0 and ms < 80.0, f"Hook valid case {idx} failed: rc={rc.returncode}, ms={ms:.1f}"
+            got_valid = cap.take_all()
+            assert len(got_valid) == len(valid_cases), f"Expected {len(valid_cases)} payloads, got {len(got_valid)}"
+            for idx, (p, (_rp, _rtp, exp_pane, exp_tp)) in enumerate(zip(got_valid, valid_cases)):
+                assert p.get("tern_pane") == exp_pane, f"valid[{idx}] bad tern_pane: {p}"
+                if exp_tp is None:
+                    assert "term_program" not in p, f"valid[{idx}] unexpected term_program: {p}"
+                else:
+                    assert p.get("term_program") == exp_tp, f"valid[{idx}] bad term_program: {p}"
+                assert p.get("project") == "myproj" and p.get("tool") == "Bash" and p.get("text") == "hello", p
+
+            # Invalid / out-of-range / leading-zero / absent TERN_PANE must omit tern_pane & term_program
+            invalid_panes: list[str | None] = [
+                None,
+                "",
+                "   ",
+                "01",
+                "000123",
+                "-1",
+                "+42",
+                "123abc",
+                "12.34",
+                "9007199254740992",   # 2^53 (out of safe exact range)
+                "18446744073709551615",  # UInt64.max
+                "999999999999999999999999",
+            ]
+            for idx, raw_pane in enumerate(invalid_panes):
+                env = dict(os.environ)
+                if raw_pane is None:
+                    env.pop("TERN_PANE", None)
+                else:
+                    env["TERN_PANE"] = raw_pane
+                env["TERM_PROGRAM"] = "iTerm.app"
+                rc = subprocess.run(
+                    [str(HOOK_BIN), "--agent", "claude", "--event", "stop", "--sock", str(sock_path)],
+                    input=json.dumps({"session_id": f"sv-bad-{idx}"}).encode("utf-8"),
+                    env=env,
+                    capture_output=True,
+                )
+                assert rc.returncode == 0, rc
+            got_invalid = cap.take_all()
+            assert len(got_invalid) == len(invalid_panes), f"Expected {len(invalid_panes)}, got {len(got_invalid)}"
+            for idx, p in enumerate(got_invalid):
+                assert "tern_pane" not in p, f"invalid[{idx}] ({invalid_panes[idx]!r}) leaked tern_pane: {p}"
+                assert "term_program" not in p, f"invalid[{idx}] ({invalid_panes[idx]!r}) leaked term_program: {p}"
+
+            # OMP & Pi TypeScript extensions with BigInt validation
+            bun_bin = shutil.which("bun")
+            if not bun_bin:
+                if os.environ.get("STRICT_TESTS") == "1":
+                    raise AssertionError("STRICT_TESTS=1: bun is required for OMP/Pi tern_pane tests")
+                print("[SKIP] T2.1 TS extensions tern_pane tagging (needs bun)")
+            else:
+                ts_driver = f"""
+import piExt from {json.dumps(str(REPO / "integrations" / "pi-voice-notify.ts"))};
+import ompExt from {json.dumps(str(REPO / "integrations" / "omp-voice-notify.ts"))};
+
+function makeBus() {{
+  const map = new Map();
+  return {{
+    on(name, fn) {{
+      if (!map.has(name)) map.set(name, []);
+      map.get(name).push(fn);
+    }},
+    async emit(name, ev, ctx) {{
+      for (const fn of (map.get(name) || [])) await fn(ev, ctx);
+    }},
+  }};
+}}
+
+const piBus = makeBus();
+piExt(piBus);
+const ompBus = makeBus();
+ompExt(ompBus);
+const piTui = (sid) => ({{ mode: "tui", hasUI: true, sessionManager: {{ getSessionId: () => sid, getSessionFile: () => "" }} }});
+const ompMain = (sid) => ({{ agent: {{ kind: "main" }}, mode: "tui", hasUI: true, sessionManager: {{ getSessionId: () => sid }} }});
+const ompHeadless = (sid) => ({{ agent: {{ kind: "main" }}, mode: "json", hasUI: false, sessionManager: {{ getSessionId: () => sid }} }});
+
+const cases = [
+  ["0", "tern"],
+  ["  2220498092049  ", "tern"],
+  ["9007199254740991", "tern"],
+  ["9007199254740992", "tern"],
+  ["000123", "tern"],
+  ["01", "tern"],
+  ["-5", "tern"],
+  ["abc", "tern"],
+  ["", "iTerm.app"],
+];
+
+for (let i = 0; i < cases.length; i++) {{
+  const [pane, tp] = cases[i];
+  if (pane) process.env.TERN_PANE = pane; else delete process.env.TERN_PANE;
+  if (tp) process.env.TERM_PROGRAM = tp; else delete process.env.TERM_PROGRAM;
+  await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "end_turn" }} }}, ompMain("omp-tp-" + i));
+  await ompBus.emit("session_stop", {{ last_assistant_message: {{ stopReason: "end_turn" }} }}, ompHeadless("omp-hl-" + i));
+  await piBus.emit("agent_end", {{ messages: [{{ role: "assistant", stopReason: "end_turn" }}] }}, piTui("pi-tp-" + i));
+  await piBus.emit("agent_settled", {{}}, piTui("pi-tp-" + i));
+  await ompBus.emit("session_shutdown", {{}}, ompMain("drain"));
+  await piBus.emit("session_shutdown", {{}}, piTui("drain"));
+}}
+"""
+                ts_env = dict(os.environ)
+                ts_env["VOICE_NOTIFY_SOCK"] = str(sock_path)
+                subprocess.check_call([bun_bin, "-e", ts_driver], env=ts_env)
+                ts_payloads = cap.take_all()
+                by_sid = {p["session"]: p for p in ts_payloads}
+                assert not any(s.startswith("omp-hl-") for s in by_sid), f"Headless OMP leaked: {by_sid.keys()}"
+                expected_valid_ts = {0: "0", 1: "2220498092049", 2: "9007199254740991"}
+                for prefix in ("omp-tp-", "pi-tp-"):
+                    for i in range(9):
+                        p = by_sid.get(f"{prefix}{i}")
+                        assert p is not None, f"Missing {prefix}{i} in {sorted(by_sid.keys())}"
+                        if i in expected_valid_ts:
+                            assert p.get("tern_pane") == expected_valid_ts[i], f"{prefix}{i}: {p}"
+                            assert p.get("term_program") == "tern", f"{prefix}{i}: {p}"
+                        else:
+                            assert "tern_pane" not in p, f"{prefix}{i} leaked tern_pane: {p}"
+                            assert "term_program" not in p, f"{prefix}{i} leaked term_program: {p}"
+            print("[PASS] T2.1: Swift Hook + OMP/Pi TS canonical [0, 2^53 - 1] tern_pane & term_program tagging")
+        finally:
+            cap.close()
+
+
+def _wait_mirror(
+    client: ControlClient,
+    predicate,
+    timeout: float = 3.0,
+    desc: str = "mirror_event",
+    collected: list[dict] | None = None,
+) -> dict:
+    """Read frames from ControlClient until a mirror_event matches predicate."""
+    if collected is not None:
+        for m in collected:
+            if m.get("op") == "mirror_event" and predicate(m):
+                return m
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        raw = client.recv_line(timeout=max(0.05, deadline - time.monotonic()))
+        if raw is None:
+            raise AssertionError(f"ControlClient EOF while waiting for {desc}")
+        obj = json.loads(raw.decode("utf-8"))
+        if collected is not None:
+            collected.append(obj)
+        if obj.get("op") == "mirror_event" and predicate(obj):
+            return obj
+    raise AssertionError(f"Timed out waiting for {desc}")
+
+
+def check_speak_policy_arbitration() -> None:
+    """Ticket 02 Slice 2: Speak Policy modes, high-priority passthrough, multi-window fail-open, sim_frontmost, tern_test gates & legacy zero regression."""
+    # T2.2a: Production mode (without --allow-sim-route) MUST reject sim_frontmost on short-conn & control frames
+    with tempfile.TemporaryDirectory(prefix="vn-t02-prod-sim-") as td:
+        base = Path(td)
+        sock = str(base / "notify.sock")
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--dry-run-all"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "T2.2a prod daemon socket did not appear"
+
+            for raw_fm in ("so.stencil.tern", "", None):
+                r = send_uds(sock, {"agent": "claude", "event": "stop", "session": "p-fm", "tern_pane": "42", "sim_frontmost": raw_fm})
+                assert r.get("status") == "sim_route_disabled", f"Prod accepted sim_frontmost={raw_fm!r}: {r}"
+
+            with ControlClient(sock) as c_bad:
+                c_bad.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "bad-fm", "epoch": 1, "sim_frontmost": "so.stencil.tern"})
+                line = c_bad.recv_line(timeout=1.0)
+                assert line is not None and json.loads(line.decode("utf-8")).get("status") == "sim_route_disabled", line
+
+            with ControlClient(sock) as c_ok:
+                c_ok.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "ok-fm", "epoch": 1})
+                assert c_ok.recv_op("lease_ack")["status"] == "ok"
+                c_ok.send_json({"op": "lease_update", "sim_frontmost": "so.stencil.tern"})
+                err1 = c_ok.recv_op("error")
+                assert err1["status"] == "sim_route_disabled", err1
+                c_ok.send_json({"op": "emit", "event_id": "fm-emit-prod", "source": "tern_native", "agent": "claude", "event": "stop", "tern_pane": "42", "sim_frontmost": None})
+                err2 = c_ok.recv_op("error")
+                assert err2["status"] == "sim_route_disabled" and err2["event_id"] == "fm-emit-prod", err2
+            print("[PASS] T2.2a: production rejects sim_frontmost on short-conn, lease_open, lease_update & emit")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # T2.2b: Test mode (--allow-sim-route WITHOUT --dry-run-all): sim_frontmost alone forces effectiveDryRun = true
+    with tempfile.TemporaryDirectory(prefix="vn-t02-sim-dry-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "ok", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+            r = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-force-1", "tern_pane": "42", "sim_frontmost": "com.apple.Safari", "sim_route": "airpods_ok"})
+            assert r["status"] == "enqueued", r
+            wait_for_log(
+                log_path,
+                lambda rows: any(row.get("event_id") == r["event_id"] and row.get("action") == "dry_run_play" for row in rows),
+                desc="sim_frontmost forced dry_run_play without --dry-run-all",
+            )
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # T2.2c: Full Speak Policy matrix, high_priority_passthrough, window_count >= 2 fail-open,
+    # focused_pane_action keep/set/clear, nil & UserNotificationCenter fail-open, tern_test hard gates, external zero regression
+    with tempfile.TemporaryDirectory(prefix="vn-t02-policy-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        wav_low_f0 = cache_dir / "lowf0.wav"
+        wav_low_f0.write_bytes(b"RIFF")
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "s", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "p", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:error#0": {"agent": "claude", "event": "error", "voice": "default", "text": "e", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "c", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            # Low-F0 clip (< 200 Hz) MUST be rejected by daemon F0 hard gate even for tern_test!
+            "lowf0agent:stop#0": {"agent": "lowf0agent", "event": "stop", "voice": "default", "text": "bad", "wav": str(wav_low_f0), "duration_s": 1.0, "f0_med_hz": 120.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--lease-ttl-sec", "30.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            pane_big = "2220498092049"
+            pane_max = "9007199254740991"  # 2^53 - 1
+            mirrors: list[dict] = []
+
+            def sync_update(c: ControlClient, payload: dict) -> None:
+                c.send_json(payload)
+                c.send_json({"op": "heartbeat", "ts_ms": int(time.time() * 1000)})
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    raw = c.recv_line(timeout=max(0.05, deadline - time.monotonic()))
+                    assert raw is not None
+                    obj = json.loads(raw.decode("utf-8"))
+                    if obj.get("op") == "mirror_event":
+                        mirrors.append(obj)
+                    elif obj.get("op") == "heartbeat_ack":
+                        return
+                raise AssertionError("Timed out syncing lease_update via heartbeat")
+
+            with ControlClient(sock) as ctrl:
+                # 1. muted = true: suppresses Tern-governed events (even high priority), does NOT write recentKeys,
+                #    and does NOT affect external Hooks without tern_pane!
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "pol-1",
+                    "epoch": 1,
+                    "app_bundle_id": "so.stencil.tern",
+                    "policy": {"mode": "always", "muted": True, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "set",
+                    "focused_pane": pane_big,
+                })
+                assert ctrl.recv_op("lease_ack")["status"] == "ok"
+
+                r_m1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "muted-retry-s", "tern_pane": pane_big, "sim_route": "airpods_ok"})
+                assert r_m1["status"] == "suppressed_muted", r_m1
+                m1 = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_m1["event_id"], desc="suppressed_muted mirror", collected=mirrors)
+                assert m1["verdict"] == "suppressed_muted", m1
+
+                r_m_hi = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "muted-hi", "tern_pane": pane_big, "sim_route": "airpods_ok"})
+                assert r_m_hi["status"] == "suppressed_muted", r_m_hi
+
+                ctrl.send_json({"op": "emit", "event_id": "cmd-muted", "source": "tern_command", "agent": "tern", "event": "command_finished", "tern_pane": pane_big, "command_name": "cargo", "sim_route": "airpods_ok"})
+                m_cmd = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cmd-muted", desc="tern_command muted mirror", collected=mirrors)
+                assert m_cmd["verdict"] == "suppressed_muted", m_cmd
+
+                # External Hook WITHOUT tern_pane must still speak even while Tern is muted!
+                r_ext = send_uds(sock, {"agent": "claude", "event": "stop", "session": "ext-while-muted", "sim_route": "airpods_ok"})
+                assert r_ext["status"] == "enqueued", r_ext
+                m_ext = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_ext["event_id"] and m.get("verdict") == "dry_run_play", desc="external played while muted", collected=mirrors)
+                assert m_ext["verdict"] == "dry_run_play", m_ext
+
+                # tern_test bypasses muted=true, still obeys mic busy/unknown & F0 >= 200 Hz hard gates!
+                ctrl.send_json({"op": "emit", "event_id": "test-ok-muted", "source": "tern_test", "agent": "tern", "event": "stop", "session": "t1", "sim_route": "airpods_ok"})
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-ok-muted" and m.get("verdict") == "enqueued", desc="tern_test enqueued", collected=mirrors)
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-ok-muted" and m.get("verdict") == "dry_run_play", desc="tern_test dry_run_play", collected=mirrors)
+
+                ctrl.send_json({"op": "emit", "event_id": "test-mic-busy", "source": "tern_test", "agent": "tern", "event": "stop", "session": "t2", "sim_route": "airpods_call"})
+                m_tb = _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-mic-busy" and m.get("verdict") == "blocked_mic_busy", desc="tern_test blocked_mic_busy", collected=mirrors)
+                assert m_tb["verdict"] == "blocked_mic_busy", m_tb
+
+                ctrl.send_json({"op": "emit", "event_id": "test-mic-unk", "source": "tern_test", "agent": "tern", "event": "stop", "session": "t3", "sim_route": "mic_unknown"})
+                m_tu = _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-mic-unk" and m.get("verdict") == "blocked_mic_unknown", desc="tern_test blocked_mic_unknown", collected=mirrors)
+                assert m_tu["verdict"] == "blocked_mic_unknown", m_tu
+
+                ctrl.send_json({"op": "emit", "event_id": "test-low-f0", "source": "tern_test", "agent": "lowf0agent", "event": "stop", "session": "t4", "sim_route": "airpods_ok"})
+                m_f0 = _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-low-f0" and m.get("verdict") == "no_safe_clip", desc="tern_test F0 gate rejected", collected=mirrors)
+                assert m_f0["verdict"] == "no_safe_clip", m_f0
+
+                # 2. Unmute -> mode=always: exact same dedupKey as r_m1 MUST NOT be dedup_dropped!
+                sync_update(ctrl, {"op": "lease_update", "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True}})
+                r_unm = send_uds(sock, {"agent": "claude", "event": "stop", "session": "muted-retry-s", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_unm["status"] == "enqueued", f"suppressed_muted polluted recentKeys: {r_unm}"
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_unm["event_id"] and m.get("verdict") == "dry_run_play", desc="unmuted retry played", collected=mirrors)
+
+                # 3. mode=unfocused_pane with window_count=1 & focused_pane=pane_big
+                sync_update(ctrl, {
+                    "op": "lease_update",
+                    "policy": {"mode": "unfocused_pane", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "set",
+                    "focused_pane": pane_big,
+                })
+                # Same pane + Tern frontmost -> suppressed_focus (and must NOT pollute recentKeys!)
+                r_f1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "focus-retry-s", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_f1["status"] == "suppressed_focus", r_f1
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_f1["event_id"] and m.get("verdict") == "suppressed_focus", desc="unfocused_pane suppressed_focus", collected=mirrors)
+
+                # Verify suppressed_focus did NOT write recentKeys: same session in background speaks immediately!
+                r_f1_bg = send_uds(sock, {"agent": "claude", "event": "stop", "session": "focus-retry-s", "tern_pane": pane_big, "sim_frontmost": "com.apple.Safari", "sim_route": "airpods_ok"})
+                assert r_f1_bg["status"] == "enqueued", f"suppressed_focus polluted recentKeys: {r_f1_bg}"
+
+                # High-priority passthrough ON: permission_prompt, permission_request, error ALL pass through!
+                for hp_ev in ("permission_prompt", "permission_request", "error"):
+                    r_hp = send_uds(sock, {"agent": "claude", "event": hp_ev, "session": f"hp-on-{hp_ev}", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                    assert r_hp["status"] == "enqueued", f"high_priority_passthrough=True failed for {hp_ev}: {r_hp}"
+
+                # High-priority passthrough OFF: permission_prompt & error suppressed on focused pane!
+                sync_update(ctrl, {"op": "lease_update", "policy": {"high_priority_passthrough": False}})
+                for hp_ev in ("permission_prompt", "error"):
+                    r_hp_off = send_uds(sock, {"agent": "claude", "event": hp_ev, "session": f"hp-off-{hp_ev}", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                    assert r_hp_off["status"] == "suppressed_focus", f"high_priority_passthrough=False should suppress {hp_ev}: {r_hp_off}"
+
+                # Different pane (2^53 - 1) speaks even when Tern is frontmost & window_count == 1
+                r_other = send_uds(sock, {"agent": "claude", "event": "stop", "session": "other-pane-s", "tern_pane": pane_max, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_other["status"] == "enqueued", r_other
+
+                # focused_pane_action = "keep" preserves pane_big
+                sync_update(ctrl, {"op": "lease_update", "window_count": 1, "focused_pane_action": "keep"})
+                r_keep = send_uds(sock, {"agent": "claude", "event": "stop", "session": "keep-check", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_keep["status"] == "suppressed_focus", f"focused_pane_action=keep lost focused_pane: {r_keep}"
+
+                # focused_pane_action = "clear" clears focused_pane (without JSON null) -> pane_big now speaks!
+                sync_update(ctrl, {"op": "lease_update", "focused_pane_action": "clear"})
+                r_clr = send_uds(sock, {"agent": "claude", "event": "stop", "session": "clear-check", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_clr["status"] == "enqueued", f"focused_pane_action=clear did not clear focused_pane: {r_clr}"
+
+                # Set focused_pane to 2^53 - 1 and verify multi-window window_count >= 2 honest fail-open!
+                sync_update(ctrl, {"op": "lease_update", "window_count": 1, "focused_pane_action": "set", "focused_pane": pane_max})
+                r_max_sup = send_uds(sock, {"agent": "claude", "event": "stop", "session": "max-pane-sup", "tern_pane": pane_max, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_max_sup["status"] == "suppressed_focus", r_max_sup
+
+                sync_update(ctrl, {"op": "lease_update", "window_count": 2, "focused_pane_action": "keep"})
+                r_multi = send_uds(sock, {"agent": "claude", "event": "stop", "session": "multi-win-fo", "tern_pane": pane_max, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_multi["status"] == "enqueued", f"window_count=2 must fail-open in unfocused_pane: {r_multi}"
+
+                # sim_frontmost = nil and com.apple.UserNotificationCenter MUST fail-open even when window_count == 1!
+                sync_update(ctrl, {"op": "lease_update", "window_count": 1, "focused_pane_action": "keep"})
+                for label, fm_val in (("nil", None), ("unc", "com.apple.UserNotificationCenter")):
+                    r_fo = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"fo-{label}", "tern_pane": pane_max, "sim_frontmost": fm_val, "sim_route": "airpods_ok"})
+                    assert r_fo["status"] == "enqueued", f"unfocused_pane failed to fail-open for {label}: {r_fo}"
+
+                # 4. mode=background_only: suppresses ANY pane when Tern is frontmost (even window_count=2 & unfocused pane)
+                sync_update(ctrl, {
+                    "op": "lease_update",
+                    "policy": {"mode": "background_only", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 2,
+                })
+                r_bg_sup = send_uds(sock, {"agent": "claude", "event": "stop", "session": "bg-sup-1", "tern_pane": "100", "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_bg_sup["status"] == "suppressed_focus", r_bg_sup
+                r_bg_hp = send_uds(sock, {"agent": "claude", "event": "error", "session": "bg-hp-1", "tern_pane": "100", "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+                assert r_bg_hp["status"] == "enqueued", r_bg_hp
+                # Fail-open on nil / UserNotificationCenter / other app
+                for label, fm_val in (("nil", None), ("unc", "com.apple.UserNotificationCenter"), ("safari", "com.apple.Safari")):
+                    r_bg_ok = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"bg-ok-{label}", "tern_pane": "100", "sim_frontmost": fm_val, "sim_route": "airpods_ok"})
+                    assert r_bg_ok["status"] == "enqueued", f"background_only failed for {label}: {r_bg_ok}"
+
+                # Re-mute before closing lease to verify immediate release on disconnect
+                sync_update(ctrl, {"op": "lease_update", "policy": {"muted": True}})
+
+            # 5. After lease closes, even a Hook carrying tern_pane speaks with 100% legacy behavior!
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if send_uds(sock, {"event": "ping"})["lease_active"] is False:
+                    break
+                time.sleep(0.02)
+            assert send_uds(sock, {"event": "ping"})["lease_active"] is False
+            r_nolease = send_uds(sock, {"agent": "claude", "event": "stop", "session": "no-lease-s", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
+            assert r_nolease["status"] == "enqueued", f"After lease close, Hook must follow legacy behavior: {r_nolease}"
+            wait_for_log(
+                log_path,
+                lambda rows: any(r.get("event_id") == r_nolease["event_id"] and r.get("action") == "dry_run_play" for r in rows),
+                desc="post-lease hook played normally",
+            )
+            print("[PASS] T2.2b/c: Speak Policy 4 modes, high-prio passthrough, multi-win & nil/UNC fail-open, focus actions, tern_test gates & no-lease zero regression")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
+def check_dual_source_fusion_and_holdback() -> None:
+    """Ticket 02 Slice 3: Instance-scoped Hook-Backed Pane, 400 ms Dual-Source Holdback, semantic classes, race boundary & atomic rollback."""
+    with tempfile.TemporaryDirectory(prefix="vn-t02-fusion-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "cs", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "cp", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:error#0": {"agent": "claude", "event": "error", "voice": "default", "text": "ce", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "ts", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "tn", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "te", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "tp", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        tts_sock = base / "tts.sock"
+
+        # Controllable mock TTS server to pause workerLoop deterministically during the eviction rollback test
+        tts_hold_gate = threading.Event()
+        tts_worker_entered = threading.Event()
+        tts_stop = threading.Event()
+        tts_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        tts_srv.bind(str(tts_sock))
+        os.chmod(tts_sock, 0o600)
+        tts_srv.listen(8)
+        tts_srv.settimeout(0.1)
+
+        def _serve_mock_tts() -> None:
+            while not tts_stop.is_set():
+                try:
+                    conn, _ = tts_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.0)
+                    _ = conn.recv(4096)
+                    tts_worker_entered.set()
+                    tts_hold_gate.wait(timeout=3.0)
+                    try:
+                        conn.sendall(b'{"status":"error","error":"mock_hold_done"}\n')
+                    except OSError:
+                        pass
+
+        tts_thread = threading.Thread(target=_serve_mock_tts, daemon=True)
+        tts_thread.start()
+
+        # Use default 400 ms holdback explicitly!
+        proc = subprocess.Popen(
+            [
+                str(DAEMON_BIN),
+                "--base-dir", str(base),
+                "--tts-sock", str(tts_sock),
+                "--allow-sim-route",
+                "--dry-run-all",
+                "--lease-ttl-sec", "60.0",
+                "--holdback-ms", "400",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "T2.3 daemon socket did not appear"
+
+            mirrors: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "fusion-1",
+                    "epoch": 1,
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                })
+                assert ctrl.recv_op("lease_ack")["status"] == "ok"
+
+                # --- Case 1: Same pane Claude -> exit -> hookless ACP -> Claude (all well within 3 s!) ---
+                pane_cycle = "2220498092049"
+                r_c1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "cyc-c1", "tern_pane": pane_cycle, "sim_route": "airpods_ok"})
+                assert r_c1["status"] == "enqueued", r_c1
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_c1["event_id"] and m.get("verdict") == "dry_run_play", desc="cycle Claude 1 played", collected=mirrors)
+
+                # Same generation native stop -> suppressed_dual_source immediately!
+                ctrl.send_json({"op": "emit", "event_id": "cyc-nat-sup", "source": "tern_native", "agent": "claude", "event": "stop", "session": "cyc-n1", "tern_pane": pane_cycle, "sim_route": "airpods_ok"})
+                m_ns = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cyc-nat-sup", desc="cycle native suppressed", collected=mirrors)
+                assert m_ns["verdict"] == "suppressed_dual_source", m_ns
+
+                # Claude exits -> pane_lifecycle(agent_exited) clears Hook-Backed Pane & advances generation!
+                ctrl.send_json({"op": "pane_lifecycle", "tern_pane": pane_cycle, "kind": "agent_exited"})
+                # Hookless ACP starts in the SAME pane and finishes immediately (< 1 s since Claude 1!) -> MUST speak after 400 ms Holdback!
+                t0_acp = time.perf_counter()
+                ctrl.send_json({"op": "emit", "event_id": "cyc-acp-play", "source": "tern_native", "agent": "claude", "event": "stop", "session": "cyc-acp", "tern_pane": pane_cycle, "sim_route": "airpods_ok"})
+                m_acp = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cyc-acp-play" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="cycle hookless ACP played", collected=mirrors)
+                acp_ms = (time.perf_counter() - t0_acp) * 1000.0
+                assert acp_ms >= 350.0, f"Hookless ACP did not wait for 400 ms Holdback: {acp_ms:.1f}ms"
+                assert m_acp["native_observed"] is True and m_acp["native_notification_class"] == "turn_finished", m_acp
+
+                # Hookless ACP exits -> Claude runs again in the SAME pane -> Hook speaks & suppresses same-gen native!
+                ctrl.send_json({"op": "pane_lifecycle", "tern_pane": pane_cycle, "kind": "agent_exited"})
+                r_c2 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "cyc-c2", "tern_pane": pane_cycle, "sim_route": "airpods_ok"})
+                assert r_c2["status"] == "enqueued", r_c2
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_c2["event_id"] and m.get("verdict") == "dry_run_play", desc="cycle Claude 2 played", collected=mirrors)
+                ctrl.send_json({"op": "emit", "event_id": "cyc-nat-sup2", "source": "tern_native", "agent": "claude", "event": "stop", "session": "cyc-n2", "tern_pane": pane_cycle, "sim_route": "airpods_ok"})
+                m_ns2 = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cyc-nat-sup2", desc="cycle native 2 suppressed", collected=mirrors)
+                assert m_ns2["verdict"] == "suppressed_dual_source", m_ns2
+
+                # --- Case 2: 800 ms consecutive same-source Hooks (Bash -> Edit) BOTH speak! ---
+                pane_tools = "501"
+                r_bash = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "tools-s1", "dedup_tool": "Bash", "tern_pane": pane_tools, "sim_route": "airpods_ok"})
+                assert r_bash["status"] == "enqueued", r_bash
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_bash["event_id"] and m.get("verdict") == "dry_run_play", desc="Bash approval played", collected=mirrors)
+                time.sleep(0.8)  # 800 ms (< 3 s cross-source window!)
+                r_edit = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "tools-s1", "dedup_tool": "Edit", "tern_pane": pane_tools, "sim_route": "airpods_ok"})
+                assert r_edit["status"] == "enqueued", f"Same-source Edit 800 ms after Bash was wrongly suppressed: {r_edit}"
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_edit["event_id"] and m.get("verdict") == "dry_run_play", desc="Edit approval played", collected=mirrors)
+                # Distinct source native needs_input on same pane IS still suppressed
+                ctrl.send_json({"op": "emit", "event_id": "tools-nat-sup", "source": "tern_native", "agent": "claude", "event": "needs_input", "session": "tools-n1", "tern_pane": pane_tools, "sim_route": "airpods_ok"})
+                m_tns = _wait_mirror(ctrl, lambda m: m.get("event_id") == "tools-nat-sup", desc="tools native suppressed", collected=mirrors)
+                assert m_tns["verdict"] == "suppressed_dual_source", m_tns
+
+                # --- Case 3: stop -> error within 200 ms: error is its own semantic class and MUST speak! ---
+                pane_se = "502"
+                r_stop = send_uds(sock, {"agent": "claude", "event": "stop", "session": "se-1", "tern_pane": pane_se, "sim_route": "airpods_ok"})
+                assert r_stop["status"] == "enqueued", r_stop
+                time.sleep(0.2)
+                ctrl.send_json({"op": "emit", "event_id": "se-err-nat", "source": "tern_native", "agent": "claude", "event": "error", "session": "se-2", "tern_pane": pane_se, "sim_route": "airpods_ok"})
+                m_err = _wait_mirror(ctrl, lambda m: m.get("event_id") == "se-err-nat" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="stop->error 200ms played", collected=mirrors)
+                assert m_err["verdict"] == "dry_run_play", m_err
+
+                # --- Case 4: Pending error Holdback MUST NOT be cancelled by permission_prompt or stop! ---
+                pane_pe = "503"
+                ctrl.send_json({"op": "emit", "event_id": "pe-err-hold", "source": "tern_native", "agent": "claude", "event": "error", "session": "pe-e", "tern_pane": pane_pe, "sim_route": "airpods_ok"})
+                time.sleep(0.1)
+                r_pp = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "pe-pp", "tern_pane": pane_pe, "sim_route": "airpods_ok"})
+                assert r_pp["status"] == "enqueued", r_pp
+                m_pp = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_pp["event_id"] and m.get("verdict") == "enqueued", desc="permission_prompt enqueued alongside pending error", collected=mirrors)
+                assert m_pp["native_observed"] is False, f"permission_prompt wrongly inherited native_observed from unrelated error: {m_pp}"
+                r_st2 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "pe-st", "tern_pane": pane_pe, "sim_route": "airpods_ok"})
+                assert r_st2["status"] == "enqueued", r_st2
+                # Pending error must still fire and play after 400 ms!
+                m_pe_err = _wait_mirror(ctrl, lambda m: m.get("event_id") == "pe-err-hold" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="pending error survived permission_prompt & stop", collected=mirrors)
+                assert m_pe_err["verdict"] == "dry_run_play", m_pe_err
+
+                # --- Case 5: Hook cancelling matching pending native Holdback inherits native_observed & native_notification_class ---
+                pane_inh = "504"
+                ctrl.send_json({"op": "emit", "event_id": "inh-nat-ni", "source": "tern_native", "agent": "claude", "event": "needs_input", "session": "inh-n", "tern_pane": pane_inh, "sim_route": "airpods_ok"})
+                time.sleep(0.1)
+                r_inh = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "inh-h", "tern_pane": pane_inh, "sim_route": "airpods_ok"})
+                assert r_inh["status"] == "enqueued", r_inh
+                m_nat_can = _wait_mirror(ctrl, lambda m: m.get("event_id") == "inh-nat-ni", desc="native needs_input cancelled by hook", collected=mirrors)
+                assert m_nat_can["verdict"] == "suppressed_dual_source" and m_nat_can["reason"] == "hook_cancelled_holdback", m_nat_can
+                m_hk_enq = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_inh["event_id"] and m.get("verdict") == "enqueued", desc="hook enqueued with inherited native_observed", collected=mirrors)
+                m_hk_play = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_inh["event_id"] and m.get("verdict") == "dry_run_play", desc="hook played with inherited native_observed", collected=mirrors)
+                assert m_hk_enq["native_observed"] is True and m_hk_enq["native_notification_class"] == "needs_attention", m_hk_enq
+                assert m_hk_play["native_observed"] is True and m_hk_play["native_notification_class"] == "needs_attention", m_hk_play
+
+                # --- Case 6: 399 / 400 / 401 ms Holdback race boundary (strictly 1 enqueued & 1 suppressed_dual_source!) ---
+                for idx_b, delay_ms in enumerate((200, 399, 400, 401, 460)):
+                    pane_b = str(600 + idx_b)
+                    nat_id = f"race-nat-{delay_ms}"
+                    ctrl.send_json({"op": "emit", "event_id": nat_id, "source": "tern_native", "agent": "tern", "event": "stop", "session": f"rb-n-{idx_b}", "tern_pane": pane_b, "sim_route": "airpods_ok"})
+                    time.sleep(delay_ms / 1000.0)
+                    r_hk = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"rb-h-{idx_b}", "tern_pane": pane_b, "sim_route": "airpods_ok"})
+                    hk_id = r_hk["event_id"]
+                    # Wait until BOTH event_ids have reached a terminal decision (dry_run_play or suppressed_dual_source)
+                    m_nat = _wait_mirror(
+                        ctrl,
+                        lambda m, nid=nat_id: m.get("event_id") == nid and m.get("verdict") in ("dry_run_play", "suppressed_dual_source"),
+                        timeout=2.0,
+                        desc=f"race {delay_ms}ms native outcome",
+                        collected=mirrors,
+                    )
+                    m_hk = _wait_mirror(
+                        ctrl,
+                        lambda m, hid=hk_id: m.get("event_id") == hid and m.get("verdict") in ("dry_run_play", "suppressed_dual_source"),
+                        timeout=2.0,
+                        desc=f"race {delay_ms}ms hook outcome",
+                        collected=mirrors,
+                    )
+                    outcomes = sorted([m_nat["verdict"], m_hk["verdict"]])
+                    assert outcomes == ["dry_run_play", "suppressed_dual_source"], (
+                        f"Holdback {delay_ms}ms boundary violated single-winner invariant: native={m_nat['verdict']}, hook={m_hk['verdict']}"
+                    )
+                    if delay_ms == 200:
+                        assert m_hk["verdict"] == "dry_run_play" and m_nat["verdict"] == "suppressed_dual_source"
+                    elif delay_ms == 460:
+                        assert m_nat["verdict"] == "dry_run_play" and m_hk["verdict"] == "suppressed_dual_source"
+
+                # --- Case 7: Atomic crossSourceRecent rollback on route block (blocked_mic_busy) ---
+                pane_rb = "510"
+                ctrl.send_json({"op": "emit", "event_id": "rb-nat-block", "source": "tern_native", "agent": "tern", "event": "stop", "session": "rb-s1", "tern_pane": pane_rb, "sim_route": "airpods_call"})
+                m_rb = _wait_mirror(ctrl, lambda m: m.get("event_id") == "rb-nat-block" and m.get("verdict") == "blocked_mic_busy", timeout=2.0, desc="native blocked_mic_busy", collected=mirrors)
+                assert m_rb["verdict"] == "blocked_mic_busy", m_rb
+                # Immediately send Hook stop on same pane (well within 3 s!) -> MUST NOT be suppressed_dual_source!
+                r_rb_hk = send_uds(sock, {"agent": "claude", "event": "stop", "session": "rb-s2", "tern_pane": pane_rb, "sim_route": "airpods_ok"})
+                assert r_rb_hk["status"] == "enqueued", f"Route-block did not roll back crossSourceRecent: {r_rb_hk}"
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_rb_hk["event_id"] and m.get("verdict") == "dry_run_play", desc="post-block hook played", collected=mirrors)
+
+                # Reverse direction for error (exempt from hookBackedInstances): Hook error blocked -> native error speaks!
+                pane_rb_err = "511"
+                r_err_blk = send_uds(sock, {"agent": "claude", "event": "error", "session": "rbe-1", "tern_pane": pane_rb_err, "sim_route": "airpods_call"})
+                assert r_err_blk["status"] == "enqueued", r_err_blk
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_err_blk["event_id"] and m.get("verdict") == "blocked_mic_busy", desc="hook error blocked", collected=mirrors)
+                ctrl.send_json({"op": "emit", "event_id": "rbe-nat-ok", "source": "tern_native", "agent": "claude", "event": "error", "session": "rbe-2", "tern_pane": pane_rb_err, "sim_route": "airpods_ok"})
+                m_rbe = _wait_mirror(ctrl, lambda m: m.get("event_id") == "rbe-nat-ok" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="post-block native error played", collected=mirrors)
+                assert m_rbe["verdict"] == "dry_run_play", m_rbe
+
+                # --- Case 8: Atomic crossSourceRecent rollback on deterministic queue eviction (overflow_dropped) ---
+                pane_evict = "512"
+                tts_worker_entered.clear()
+                tts_hold_gate.clear()
+                # Step 1: Enqueue a blocker with custom text so workerLoop pauses inside requestRuntimeTTS
+                r_blk = send_uds(sock, {"agent": "claude", "event": "stop", "session": "ev-blocker", "text": "hold-worker", "sim_route": "airpods_ok"})
+                assert r_blk["status"] == "enqueued", r_blk
+                assert tts_worker_entered.wait(timeout=2.0), "Worker did not enter mock TTS hold!"
+
+                # Step 2: Emit tern_native stop on pane_evict -> waits 400 ms -> enters queue slot 1 (oldest prio 1!)
+                ctrl.send_json({"op": "emit", "event_id": "ev-victim-nat", "source": "tern_native", "agent": "tern", "event": "stop", "session": "ev-v", "tern_pane": pane_evict, "sim_route": "airpods_ok"})
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "ev-victim-nat" and m.get("verdict") == "enqueued", timeout=2.0, desc="eviction victim enqueued", collected=mirrors)
+
+                # Step 3: Fill remaining 4 queue slots with newer prio-1 stops, then send a prio-3 permission_prompt to evict ev-victim-nat!
+                for k in range(4):
+                    rf = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"ev-fill-{k}", "sim_route": "airpods_ok"})
+                    assert rf["status"] == "enqueued", rf
+                r_evictor = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "ev-hi", "sim_route": "airpods_ok"})
+                assert r_evictor["status"] == "enqueued", r_evictor
+                m_ev = _wait_mirror(ctrl, lambda m: m.get("event_id") == "ev-victim-nat" and m.get("verdict") == "overflow_dropped", timeout=2.0, desc="eviction victim overflow_dropped", collected=mirrors)
+                assert m_ev["reason"] == "queue_evicted", m_ev
+
+                # Release worker and immediately send Hook stop on pane_evict (well within 3 s!) -> MUST NOT be suppressed_dual_source!
+                tts_hold_gate.set()
+                time.sleep(0.1)
+                r_after_ev = send_uds(sock, {"agent": "claude", "event": "stop", "session": "ev-retry-hk", "tern_pane": pane_evict, "sim_route": "airpods_ok"})
+                assert r_after_ev["status"] == "enqueued", f"Queue eviction did not roll back crossSourceRecent: {r_after_ev}"
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_after_ev["event_id"] and m.get("verdict") == "dry_run_play", timeout=3.0, desc="post-eviction hook played", collected=mirrors)
+
+            print("[PASS] T2.3: instance-scoped Hook-Backed Pane (Claude->exit->ACP->Claude), 800ms Bash/Edit, stop->error, pending error isolation, 399/400/401ms boundary, route-block & eviction rollback")
+        finally:
+            tts_hold_gate.set()
+            tts_stop.set()
+            tts_srv.close()
+            tts_thread.join(timeout=2.0)
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
 def main() -> None:
     os.environ.pop("VOICE_NOTIFY_SUMMARY", None)  # set when run inside a session that has the summary mod
     # 0. Static + unit checks
@@ -2120,6 +2911,11 @@ def main() -> None:
 
     # 2d. Ticket 01: daemon control channel, safe FD handover & Voice Bridge
     check_control_channel_and_bridge()
+
+    # 2e. Ticket 02: Hook & TS extension tern_pane tagging, Speak Policy arbitration & dual-source fusion
+    check_hook_tern_pane_tagging()
+    check_speak_policy_arbitration()
+    check_dual_source_fusion_and_holdback()
 
     # 2c. Default route policy (no --require-headphones): speakers/HDMI/virtual outputs allowed when mic is idle,
     #     while mic busy/unknown still fail closed before TTS and post-synth.

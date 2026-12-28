@@ -831,6 +831,23 @@ guard let finalEvent = eventName, !finalEvent.isEmpty else {
     finish()
 }
 
+private let maxTernPaneID: UInt64 = 9_007_199_254_740_991
+
+private func normalizeTernPane(_ raw: String?) -> String? {
+    guard let s = raw else { return nil }
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.count > 1 && trimmed.utf8.first == 0x30 {
+        return nil
+    }
+    guard trimmed.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+          let val = UInt64(trimmed),
+          val <= maxTernPaneID else {
+        return nil
+    }
+    return trimmed
+}
+
 var payload: [String: Any] = ["agent": agent.lowercased(), "event": finalEvent, "session": sessionID]
 if dryRun { payload["dry_run"] = true }
 if isQuestion { payload["question"] = true }
@@ -840,6 +857,13 @@ if let proj = projectName, !proj.isEmpty { payload["project"] = String(proj.pref
 if let tn = toolName, !tn.isEmpty { payload["tool"] = String(tn.prefix(40)) }
 if let dt = dedupToolName, !dt.isEmpty { payload["dedup_tool"] = String(dt.prefix(40)) }
 if let tx = textOverride, !tx.isEmpty { payload["text"] = String(tx.prefix(120)) }
+let hookEnv = ProcessInfo.processInfo.environment
+if let ternPane = normalizeTernPane(hookEnv["TERN_PANE"]) {
+    payload["tern_pane"] = ternPane
+    if let tp = hookEnv["TERM_PROGRAM"]?.trimmingCharacters(in: .whitespacesAndNewlines), !tp.isEmpty {
+        payload["term_program"] = String(tp.prefix(64))
+    }
+}
 
 guard let body = try? JSONSerialization.data(withJSONObject: payload),
       let lineData = String(data: body, encoding: .utf8).map({ ($0 + "\n").data(using: .utf8)! }) else { finish() }
