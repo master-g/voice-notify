@@ -44,7 +44,7 @@
 
 ## Forbidden Files
 
-- Never commit `build/`, `__pycache__/`, `*.pyc`, `.DS_Store`, `local.mk`, `.env.local`, `PROJECT_MEMORY.md`, third-party audio files, model weights, or machine-specific paths.
+- Never commit `build/`, `__pycache__/`, `*.pyc`, `.DS_Store`, `local.mk`, `.env.local`, `PROJECT_MEMORY.md`, `memory/`, third-party audio files, model weights, or machine-specific paths.
 - Never hand-edit installed host copies (`~/.local/bin/voice-notify*`, `~/Library/LaunchAgents/com.local.voice-notify*.plist`) directly; sync via `make install-agent`.
 
 ## Verification & Review Rules
@@ -54,18 +54,19 @@
 
 ## 项目记忆 (回写约定)
 
-跨会话的持久信息记录在 [PROJECT_MEMORY.md](./PROJECT_MEMORY.md)，只写代码、Git 和文档推导不出的内容。
+跨会话的持久信息以 [PROJECT_MEMORY.md](./PROJECT_MEMORY.md) 为索引，条目分主题放在 `memory/*.md`，只写代码、Git 和文档推导不出的内容。开工前读 PROJECT_MEMORY.md，再读索引里与任务相关的主题文件；`memory/general.md` 每次都读。
 
 收尾顺序：验证 → 回写记忆 → 提交 → 推送。回写与本次改动进同一个提交；不提交的任务在结束前回写。
 
 回写是提炼，不是记录：
 
-- 「上次会话」「下次运行」整节改写成一块（分支、验证命令与实际结果、停在何处；接下来做什么），旧块直接删，历史由 Git 保存。
-- 本次确认的决策追加到「已验证的事实」，走不通的路径及原因追加到「失败尝试」；每条一行，写结论、原因和来源或适用范围。能从 `git log`、代码或计划文档 30 秒内推出来的（commit SHA、进度状态、计划内容）不写，只留一行指向证据目录。
+- PROJECT_MEMORY.md 的「上次会话」「下次运行」整节改写成一块（分支、验证命令与实际结果、停在何处；接下来做什么），旧块直接删，历史由 Git 保存。
+- 条目写进它所属的主题文件，跨主题的进 `memory/general.md`：确认的决策追加到「已验证的事实」，走不通的路径及原因追加到「失败尝试」；每条一行，写结论、原因和来源或适用范围。能从 `git log`、代码或计划文档 30 秒内推出来的（commit SHA、进度状态、计划内容）不写，只留一行指向证据目录。
+- 证据写仓库内路径，临时目录里的先搬进仓库。结论依赖某处代码或文档时，可在条目里加 `〔核对：<路径> 含 "<文本>"〕`，那处变了门禁会提醒。
 - 同主题已有条目就改写它，不追加；结论被推翻就删旧条。写不进两行的长期知识搬进 docs/ 后只留一行指针；反复出现或每次会话都要先知道的陷阱，晋升到本文件「工作流与陷阱」后从记忆里删掉。
-- 每条从「已验证的事实」「失败尝试」消失的条目，在「上次会话」里写一行 `移出：<条目开头> → <去向>`。去向是文件路径（可带「节名」）、`并入 <现存条目的开头>` 或 `作废（原因）`；同主题的改写不用写。
-- 结束前核对门槛：全文 ≤ 24 KB，单行 ≤ 300 字符，改写节各一块。超限时先晋升规则，再搬出、合并，最后作废已过期的条目。装了 bootstrap-agents 技能的会话用它的 `scripts/memory.py check` 校验门槛和每条消失条目的去向，`compact` 只压改写节；追加节条目由人处理，脚本不自动删。
+- 每条从主题文件消失的条目，在「上次会话」里写一行 `移出：<条目开头> → <去向>`。去向是文件路径（可带「节名」）、`并入 <现存条目的开头>` 或 `作废（原因）`；同主题的改写和主题文件之间的移动不用写。
+- 结束前核对门槛：PROJECT_MEMORY.md 和每个主题文件各 ≤ 8 KB，合计 ≤ 48 KB，单行 ≤ 300 字符，改写节各一块。超限时先晋升规则，再搬出、合并，最后作废已过期的条目。装了 bootstrap-agents 技能的会话用它的 `scripts/memory.py check PROJECT_MEMORY.md` 校验；条目由人处理，脚本不自动删。
 
-<!-- bootstrap-agents convention v5 -->
+<!-- bootstrap-agents convention v6 -->
 
-- Repo override: `PROJECT_MEMORY.md` is gitignored here because it contains local machine paths and voice-reference details; update it locally at session end without staging or committing it.
+- Repo override: `PROJECT_MEMORY.md` and `memory/` are gitignored here because they contain local machine paths and voice-reference details and this repo is public. Update them locally at session end without staging or committing them. Git keeps no history of them, so `memory.py check` cannot detect dropped entries: before removing or merging entries, copy the old files into `plans/` (also gitignored).
