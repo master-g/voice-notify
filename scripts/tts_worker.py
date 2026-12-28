@@ -133,7 +133,7 @@ class VoiceConfig:
     def resolve_voice(self, agent: str, requested: str | None = None) -> VoiceProfile | None:
         if requested:
             return self.voices.get(requested)
-        vname = self.voice_by_agent.get(agent, self.default_voice)
+        vname = self.voice_by_agent.get(agent.lower(), self.default_voice)
         return self.voices.get(vname) or self.voices.get(self.default_voice)
 
 
@@ -472,6 +472,49 @@ PHRASE_VARIANTS: dict[tuple[str, str], list[str]] = {
         "ハーダーからのお知らせが届いています。",
         "ハーダーの画面をご確認ください。",
         "ハーダーから連絡が届いています。",
+    ],
+    # Tern Agent-neutral pools (long-running commands & unknown ACP agents; resolves via default_voice)
+    ("tern", "command_finished"): [
+        "コマンドの実行が完了しました。",
+        "お待たせしました、コマンドが終わりました。",
+        "コマンドの処理が無事に完了しました。",
+        "実行中だったコマンドが完了しています。",
+        "コマンドの完了をお知らせします。",
+    ],
+    ("tern", "command_failed"): [
+        "コマンドがエラーで終了しました。",
+        "コマンドの実行に失敗しました。確認してください。",
+        "コマンドでエラーが発生しています。",
+        "実行中だったコマンドが失敗しました。",
+        "コマンドが異常終了しました。",
+    ],
+    ("tern", "stop"): [
+        "作業が完了しました。",
+        "お待たせしました、タスクが終わりました。",
+        "処理が無事に完了しました。",
+        "実行中だったタスクが完了しています。",
+        "作業の完了をお知らせします。",
+    ],
+    ("tern", "needs_input"): [
+        "確認をお願いしたいことがあります。",
+        "入力をお待ちしています。",
+        "進める前にご確認をお願いします。",
+        "ご判断が必要な項目があります。",
+        "お返事をお待ちしています。",
+    ],
+    ("tern", "error"): [
+        "エラーが発生しました。確認してください。",
+        "処理中に問題が起きています。",
+        "エラーのため停止しました。",
+        "異常が発生しています。ご確認ください。",
+        "実行中にエラーが見つかりました。",
+    ],
+    ("tern", "permission_prompt"): [
+        "操作の許可をお願いします。",
+        "実行の承認をお待ちしています。",
+        "続けるには許可が必要です。",
+        "確認と許可をお願いできますか。",
+        "権限の確認をお願いします。",
     ],
 }
 

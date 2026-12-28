@@ -1,4 +1,5 @@
 {
+  "_comment": "Agents not listed in voice_by_agent (including Agent-neutral 'tern' pools) automatically resolve to default_voice. Add an explicit 'tern' entry under voice_by_agent only if you want a dedicated voice.",
   "default_voice": "default",
   "voice_by_agent": {
     "claude": "default",

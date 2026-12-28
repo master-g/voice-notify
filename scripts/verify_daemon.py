@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import contextlib
 import fcntl
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -226,15 +228,36 @@ def check_worker_and_generator_unit() -> None:
     assert "alt" in builtin_cfg.voices
     assert builtin_cfg.voices["default"].duration_scale == 1.10
 
+    required_tern_scenarios = {
+        ("tern", "command_finished"),
+        ("tern", "command_failed"),
+        ("tern", "stop"),
+        ("tern", "needs_input"),
+        ("tern", "error"),
+        ("tern", "permission_prompt"),
+    }
+    assert required_tern_scenarios.issubset(worker_mod.PHRASE_VARIANTS.keys()), (
+        f"Missing tern phrase scenarios: {required_tern_scenarios - set(worker_mod.PHRASE_VARIANTS.keys())}"
+    )
+    brand_labels = tuple(worker_mod.HARNESS_LABEL_JA.values())
+    disallowed_tag_chars = ("!", "！", "[", "]", "<", ">", "［", "］", "＜", "＞")
     for (agent, event), phrases in worker_mod.PHRASE_VARIANTS.items():
-        assert 5 <= len(phrases) <= 8, f"Expected 5-8 variants for {agent}:{event}, got {len(phrases)}"
+        if agent == "tern":
+            assert len(phrases) == 5, f"Expected exactly 5 variants for tern:{event}, got {len(phrases)}"
+        else:
+            assert 5 <= len(phrases) <= 8, f"Expected 5-8 variants for {agent}:{event}, got {len(phrases)}"
         assert len(set(phrases)) == len(phrases), f"Duplicate phrase in {agent}:{event}"
-        expected_label = worker_mod.HARNESS_LABEL_JA[agent]
         for ph in phrases:
-            assert expected_label in ph, f"Missing harness label {expected_label} in {agent}:{event}: {ph}"
-            assert "！" not in ph, f"Disallowed exclamation mark in {agent}:{event}: {ph}"
-    assert sum(len(v) for v in worker_mod.PHRASE_VARIANTS.values()) == 160
+            assert not any(ch in ph for ch in disallowed_tag_chars), f"Disallowed tag/mark in {agent}:{event}: {ph}"
+            if agent == "tern":
+                assert not any(lbl in ph for lbl in brand_labels), f"Brand label leaked into tern:{event}: {ph}"
+            else:
+                expected_label = worker_mod.HARNESS_LABEL_JA[agent]
+                assert expected_label in ph, f"Missing harness label {expected_label} in {agent}:{event}: {ph}"
+    assert sum(len(v) for v in worker_mod.PHRASE_VARIANTS.values()) == 190
     assert ("pi", "stop") in worker_mod.PHRASE_VARIANTS and ("omp", "permission_prompt") in worker_mod.PHRASE_VARIANTS
+    assert worker_mod.render_phrase("tern", "command_finished") == worker_mod.PHRASE_VARIANTS[("tern", "command_finished")][0]
+    assert worker_mod.render_phrase("tern", "command_failed") == worker_mod.PHRASE_VARIANTS[("tern", "command_failed")][0]
 
     assert worker_mod.render_phrase("claude", "permission_prompt", tool="Bash") == "クロードがコマンド実行の許可をお待ちしています。"
     assert worker_mod.render_phrase("agy", "stop", project="voice-notify") == "voice notify、アンティグラビティのタスクが完了しました。"
@@ -268,6 +291,82 @@ def check_worker_and_generator_unit() -> None:
         assert loaded_cfg.resolve_voice("claude").name == "studio_a"
         assert loaded_cfg.resolve_voice("claude").ref_wav == str(fake_ref.resolve()), "Relative ref_wav must resolve against voices.json dir"
         assert loaded_cfg.resolve_voice("agy").name == "studio_b"
+        # "tern" omitted from voice_by_agent must resolve to actual default_voice (never hardcoded "default")
+        assert loaded_cfg.resolve_voice("tern").name == "studio_a"
+        assert loaded_cfg.resolve_voice("TERN").name == "studio_a"
+
+        custom_cfg_path = bdir / "custom_default_voices.json"
+        custom_cfg_path.write_text(
+            json.dumps(
+                {
+                    "default_voice": "custom_announcer",
+                    "voice_by_agent": {"claude": "studio_b"},
+                    "voices": {
+                        "custom_announcer": {"ref_wav": "refs/ref.wav", "style": "Clear polite announcer tone.", "duration_scale": 1.05, "seed": 202},
+                        "studio_b": {"ref_wav": str(fake_ref), "style": "Bright polite announcer tone.", "duration_scale": 1.0, "seed": 42},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        custom_cfg = worker_mod.load_voice_config(bdir, explicit_path=custom_cfg_path)
+        assert "default" not in custom_cfg.voices
+        assert custom_cfg.resolve_voice("tern").name == "custom_announcer"
+        assert custom_cfg.resolve_voice("TERN").name == "custom_announcer"
+        assert custom_cfg.resolve_voice("claude").name == "studio_b"
+
+        # config/voices.example.json must remain valid schema and resolve "tern" to its default_voice
+        example_cfg = worker_mod.load_voice_config(bdir, explicit_path=REPO / "config" / "voices.example.json")
+        assert example_cfg.resolve_voice("tern").name == example_cfg.default_voice
+
+        # Incremental cache generation with custom default_voice reuses existing 160 non-tern clips and synthesizes only the 30 new tern:* clips
+        inc_cache = bdir / "inc_cache"
+        non_tern_phrases = {k: v for k, v in worker_mod.PHRASE_VARIANTS.items() if k[0] != "tern"}
+        assert sum(len(v) for v in non_tern_phrases.values()) == 160
+        inc_synth_calls: list[tuple[str, str, int]] = []
+
+        def _inc_stub_synth(raw_text: str, prof, seed: int, tmp_wav: Path) -> tuple[float, float, int, float]:
+            inc_synth_calls.append((prof.name, raw_text, seed))
+            tmp_wav.write_bytes(b"RIFF-INC")
+            return 1.1, 340.0, 24000, 0.5
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            m_base_path = gen_mod.publish_generation(
+                inc_cache,
+                lambda gd: gen_mod.build_generation_manifest(
+                    gd,
+                    voice_cfg=custom_cfg,
+                    model_id="m-inc",
+                    codec_id="c-inc",
+                    model_label="Irodori-TTS-v5-Small/model.safetensors",
+                    synthesize_clip_fn=_inc_stub_synth,
+                    phrases_map=non_tern_phrases,
+                ),
+                gen_id="20260101-000010",
+            )
+            assert len(inc_synth_calls) == 160
+            base_manifest = json.loads(m_base_path.read_text("utf-8"))
+            inc_synth_calls.clear()
+            m_full_path = gen_mod.publish_generation(
+                inc_cache,
+                lambda gd: gen_mod.build_generation_manifest(
+                    gd,
+                    voice_cfg=custom_cfg,
+                    model_id="m-inc",
+                    codec_id="c-inc",
+                    model_label="Irodori-TTS-v5-Small/model.safetensors",
+                    synthesize_clip_fn=_inc_stub_synth,
+                    existing_manifest=base_manifest,
+                    reuse_existing=True,
+                ),
+                gen_id="20260101-000011",
+            )
+        assert len(inc_synth_calls) == 30, f"Expected exactly 30 newly synthesized tern:* clips, got {len(inc_synth_calls)}"
+        assert all(vname == "custom_announcer" for vname, _, _ in inc_synth_calls), "All tern:* clips must use custom default_voice"
+        full_manifest = json.loads(m_full_path.read_text("utf-8"))
+        assert len(full_manifest) == 190
+        tern_entries = [v for k, v in full_manifest.items() if k.startswith("tern:")]
+        assert len(tern_entries) == 30 and all(e["voice"] == "custom_announcer" for e in tern_entries)
 
         # Explicit missing config must raise FileNotFoundError (never silently fall back)
         try:
@@ -2438,7 +2537,7 @@ def check_speak_policy_arbitration() -> None:
             "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "c", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
             "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
             # Low-F0 clip (< 200 Hz) MUST be rejected by daemon F0 hard gate even for tern_test!
-            "lowf0agent:stop#0": {"agent": "lowf0agent", "event": "stop", "voice": "default", "text": "bad", "wav": str(wav_low_f0), "duration_s": 1.0, "f0_med_hz": 120.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "bad", "wav": str(wav_low_f0), "duration_s": 1.0, "f0_med_hz": 120.0},
         }
         (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -2522,7 +2621,7 @@ def check_speak_policy_arbitration() -> None:
                 m_tu = _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-mic-unk" and m.get("verdict") == "blocked_mic_unknown", desc="tern_test blocked_mic_unknown", collected=mirrors)
                 assert m_tu["verdict"] == "blocked_mic_unknown", m_tu
 
-                ctrl.send_json({"op": "emit", "event_id": "test-low-f0", "source": "tern_test", "agent": "lowf0agent", "event": "stop", "session": "t4", "sim_route": "airpods_ok"})
+                ctrl.send_json({"op": "emit", "event_id": "test-low-f0", "source": "tern_test", "agent": "tern", "event": "error", "session": "t4", "sim_route": "airpods_ok"})
                 m_f0 = _wait_mirror(ctrl, lambda m: m.get("event_id") == "test-low-f0" and m.get("verdict") == "no_safe_clip", desc="tern_test F0 gate rejected", collected=mirrors)
                 assert m_f0["verdict"] == "no_safe_clip", m_f0
 
@@ -2884,6 +2983,336 @@ def check_dual_source_fusion_and_holdback() -> None:
             proc.wait(timeout=3)
 
 
+def check_neutral_fallback_and_readiness() -> None:
+    """Ticket 03: Tern-scoped semantic-whitelist neutral fallback, 6-pool readiness, external zero regression & F0 gate."""
+    required_tern_pools = [
+        "tern:command_failed",
+        "tern:command_finished",
+        "tern:error",
+        "tern:needs_input",
+        "tern:permission_prompt",
+        "tern:stop",
+    ]
+
+    # T3.1: Full 6-pool readiness, Tern-governed unknown ACP Agent fallback, own-pool precedence, and external zero regression
+    with tempfile.TemporaryDirectory(prefix="vn-t03-full-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wavs: dict[str, Path] = {}
+        for name in (
+            "claude_stop",
+            "tern_command_failed",
+            "tern_command_finished",
+            "tern_error",
+            "tern_needs_input",
+            "tern_permission_prompt",
+            "tern_stop",
+        ):
+            p = cache_dir / f"{name}.wav"
+            p.write_bytes(b"RIFF")
+            wavs[name] = p
+
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "cs", "wav": str(wavs["claude_stop"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_failed#0": {"agent": "tern", "event": "command_failed", "voice": "default", "text": "cf", "wav": str(wavs["tern_command_failed"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "cd", "wav": str(wavs["tern_command_finished"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "er", "wav": str(wavs["tern_error"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "ni", "wav": str(wavs["tern_needs_input"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "pp", "wav": str(wavs["tern_permission_prompt"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "st", "wav": str(wavs["tern_stop"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--holdback-ms", "50", "--lease-ttl-sec", "30.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            ping = send_uds(sock, {"agent": "claude", "event": "ping"})
+            assert ping["tern_pools_ready"] is True, ping
+            assert sorted(ping["tern_pools_available"]) == required_tern_pools, ping
+
+            mirrors: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "t03-full-1",
+                    "epoch": 1,
+                    "app_bundle_id": "so.stencil.tern",
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "clear",
+                })
+                ack = ctrl.recv_op("lease_ack")
+                assert ack["tern_pools_ready"] is True and sorted(ack["tern_pools_available"]) == required_tern_pools, ack
+
+                # Unknown ACP Agent (goose) via Tern-governed Hook (active lease + tern_pane) hits exact tern:<event>
+                for ev, expected_wav_key in (
+                    ("stop", "tern_stop"),
+                    ("needs_input", "tern_needs_input"),
+                    ("permission_prompt", "tern_permission_prompt"),
+                    ("permission_request", "tern_permission_prompt"),
+                    ("error", "tern_error"),
+                ):
+                    r = send_uds(sock, {"agent": "goose", "event": ev, "session": f"goose-hk-{ev}", "tern_pane": "701", "sim_route": "airpods_ok"})
+                    assert r["status"] == "enqueued", (ev, r)
+                    m = _wait_mirror(ctrl, lambda x, eid=r["event_id"]: x.get("event_id") == eid and x.get("verdict") == "dry_run_play", desc=f"goose hook {ev}", collected=mirrors)
+                    assert m["verdict"] == "dry_run_play", m
+                    rows = wait_for_log(log_path, lambda rs, eid=r["event_id"]: any(x.get("event_id") == eid and x.get("action") == "dry_run_play" for x in rs), desc=f"log goose hook {ev}")
+                    play_row = next(x for x in rows if x.get("event_id") == r["event_id"] and x.get("action") == "dry_run_play")
+                    assert play_row["wav"] == str(wavs[expected_wav_key]), f"Expected {expected_wav_key} for goose:{ev}, got {play_row}"
+
+                # Unknown ACP Agent via tern_native & tern_test, and tern_command exact pools
+                for eid, src, ag, ev, pane, expected_wav_key in (
+                    ("t3-nat-stop", "tern_native", "goose", "stop", "702", "tern_stop"),
+                    ("t3-nat-ni", "tern_native", "goose", "needs_input", "702", "tern_needs_input"),
+                    ("t3-nat-err", "tern_native", "goose", "error", "702", "tern_error"),
+                    ("t3-cmd-ok", "tern_command", "tern", "command_finished", "703", "tern_command_finished"),
+                    ("t3-cmd-fail", "tern_command", "tern", "command_failed", "703", "tern_command_failed"),
+                    ("t3-test-goose", "tern_test", "goose", "stop", None, "tern_stop"),
+                ):
+                    frame: dict = {"op": "emit", "event_id": eid, "source": src, "agent": ag, "event": ev, "session": eid, "sim_route": "airpods_ok"}
+                    if pane is not None:
+                        frame["tern_pane"] = pane
+                    ctrl.send_json(frame)
+                    _wait_mirror(ctrl, lambda x, e=eid: x.get("event_id") == e and x.get("verdict") == "dry_run_play", timeout=2.0, desc=f"emit {eid}", collected=mirrors)
+                    rows = wait_for_log(log_path, lambda rs, e=eid: any(x.get("event_id") == e and x.get("action") == "dry_run_play" for x in rs), desc=f"log {eid}")
+                    play_row = next(x for x in rows if x.get("event_id") == eid and x.get("action") == "dry_run_play")
+                    assert play_row["wav"] == str(wavs[expected_wav_key]), f"{eid}: expected {expected_wav_key}, got {play_row}"
+
+                # Non-whitelisted events (notification, auth_success) on unknown agent do NOT cross-fallback to tern:stop
+                for non_wl_ev in ("notification", "auth_success"):
+                    r_nwl = send_uds(sock, {"agent": "goose", "event": non_wl_ev, "session": f"goose-nwl-{non_wl_ev}", "tern_pane": "704", "sim_route": "airpods_ok"})
+                    assert r_nwl["status"] == "enqueued", r_nwl
+                    m_nwl = _wait_mirror(ctrl, lambda x, eid=r_nwl["event_id"]: x.get("event_id") == eid and x.get("verdict") == "no_safe_clip", desc=f"non-whitelist {non_wl_ev}", collected=mirrors)
+                    assert m_nwl["verdict"] == "no_safe_clip", m_nwl
+
+                # Known agent (claude) still uses its own pool, never tern:stop
+                r_cl = send_uds(sock, {"agent": "claude", "event": "stop", "session": "cl-own-1", "tern_pane": "705", "sim_route": "airpods_ok"})
+                assert r_cl["status"] == "enqueued", r_cl
+                _wait_mirror(ctrl, lambda x, eid=r_cl["event_id"]: x.get("event_id") == eid and x.get("verdict") == "dry_run_play", desc="claude own pool", collected=mirrors)
+                cl_rows = wait_for_log(log_path, lambda rs, eid=r_cl["event_id"]: any(x.get("event_id") == eid and x.get("action") == "dry_run_play" for x in rs), desc="log claude own pool")
+                assert next(x for x in cl_rows if x.get("event_id") == r_cl["event_id"] and x.get("action") == "dry_run_play")["wav"] == str(wavs["claude_stop"])
+
+                # External unknown agent WITHOUT tern_pane (while lease IS active & all 6 tern:* pools ready!) MUST return no_safe_clip
+                for ext_ev in ("stop", "error", "needs_input", "permission_prompt"):
+                    r_ext = send_uds(sock, {"agent": "goose", "event": ext_ev, "session": f"ext-nopane-{ext_ev}", "sim_route": "airpods_ok"})
+                    assert r_ext["status"] == "enqueued", r_ext
+                    wait_for_log(log_path, lambda rs, eid=r_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"external no-pane {ext_ev} no_safe_clip")
+
+            # Close lease: without active lease, even a stale tern_pane on unknown agent MUST return no_safe_clip
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if send_uds(sock, {"agent": "claude", "event": "ping"})["lease_active"] is False:
+                    break
+                time.sleep(0.03)
+            assert send_uds(sock, {"agent": "claude", "event": "ping"})["lease_active"] is False
+
+            for label, extra in (("stale-pane", {"tern_pane": "701"}), ("no-pane", {})):
+                r_nl = send_uds(sock, {"agent": "goose", "event": "stop", "session": f"nolease-{label}", "sim_route": "airpods_ok", **extra})
+                assert r_nl["status"] == "enqueued", r_nl
+                wait_for_log(log_path, lambda rs, eid=r_nl["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"no-lease {label} no_safe_clip")
+
+            print("[PASS] T3.1: 6-pool readiness, Tern-governed unknown ACP fallback, own-pool precedence & external zero regression")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # T3.2: Partial pools & strict semantic-compatibility whitelist (command_failed NEVER speaks tern:stop or tern:notification!)
+    with tempfile.TemporaryDirectory(prefix="vn-t03-partial-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wavs: dict[str, Path] = {}
+        for name in ("tern_command_finished", "tern_stop", "tern_needs_input", "tern_permission_prompt", "tern_error", "tern_notification"):
+            p = cache_dir / f"{name}.wav"
+            p.write_bytes(b"RIFF")
+            wavs[name] = p
+
+        # Start with 4/6 required pools (missing tern:command_failed & tern:error) + stray tern:notification
+        manifest_4 = {
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "cd", "wav": str(wavs["tern_command_finished"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "st", "wav": str(wavs["tern_stop"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "ni", "wav": str(wavs["tern_needs_input"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "pp", "wav": str(wavs["tern_permission_prompt"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:notification#0": {"agent": "tern", "event": "notification", "voice": "default", "text": "nt", "wav": str(wavs["tern_notification"]), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest_4), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--holdback-ms", "50", "--lease-ttl-sec", "30.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            expected_4 = ["tern:command_finished", "tern:needs_input", "tern:permission_prompt", "tern:stop"]
+            ping4 = send_uds(sock, {"agent": "claude", "event": "ping"})
+            assert ping4["tern_pools_ready"] is False, ping4
+            assert sorted(ping4["tern_pools_available"]) == expected_4, ping4
+
+            mirrors: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "t03-partial-1",
+                    "epoch": 1,
+                    "app_bundle_id": "so.stencil.tern",
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "clear",
+                })
+                ack4 = ctrl.recv_op("lease_ack")
+                assert ack4["tern_pools_ready"] is False and sorted(ack4["tern_pools_available"]) == expected_4, ack4
+
+                # Missing tern:command_failed & tern:error -> MUST return no_safe_clip, NEVER tern:stop or tern:notification!
+                for eid, src, ag, ev in (
+                    ("p4-tern-cf", "tern_command", "tern", "command_failed"),
+                    ("p4-goose-cf", "tern_native", "goose", "command_failed"),
+                    ("p4-tern-err", "tern_native", "tern", "error"),
+                    ("p4-goose-err", "tern_native", "goose", "error"),
+                ):
+                    ctrl.send_json({"op": "emit", "event_id": eid, "source": src, "agent": ag, "event": ev, "session": eid, "tern_pane": "801", "sim_route": "airpods_ok"})
+                    m = _wait_mirror(ctrl, lambda x, e=eid: x.get("event_id") == e and x.get("verdict") in ("no_safe_clip", "dry_run_play"), timeout=2.0, desc=f"partial {eid}", collected=mirrors)
+                    assert m["verdict"] == "no_safe_clip", f"{eid} must return no_safe_clip instead of speaking incompatible clip: {m}"
+
+                # Hot-reload manifest: add tern:error (5/6 pools) -> command_failed falls back to tern:error
+                manifest_5 = dict(manifest_4)
+                manifest_5["tern:error#0"] = {"agent": "tern", "event": "error", "voice": "default", "text": "er", "wav": str(wavs["tern_error"]), "duration_s": 1.0, "f0_med_hz": 350.0}
+                time.sleep(0.05)
+                (cache_dir / "manifest.json").write_text(json.dumps(manifest_5), encoding="utf-8")
+                ctrl.send_json({"op": "heartbeat", "ts_ms": int(time.time() * 1000)})
+                hb5 = ctrl.recv_op("heartbeat_ack")
+                assert hb5["tern_pools_ready"] is False, hb5
+                assert sorted(hb5["tern_pools_available"]) == [p for p in required_tern_pools if p != "tern:command_failed"], hb5
+
+                for eid, src, ag in (("p5-tern-cf", "tern_command", "tern"), ("p5-goose-cf", "tern_native", "goose")):
+                    ctrl.send_json({"op": "emit", "event_id": eid, "source": src, "agent": ag, "event": "command_failed", "session": eid, "tern_pane": "802", "sim_route": "airpods_ok"})
+                    _wait_mirror(ctrl, lambda x, e=eid: x.get("event_id") == e and x.get("verdict") == "dry_run_play", timeout=2.0, desc=f"{eid} -> tern:error", collected=mirrors)
+                    rows = wait_for_log(log_path, lambda rs, e=eid: any(x.get("event_id") == e and x.get("action") == "dry_run_play" for x in rs), desc=f"log {eid}")
+                    assert next(x for x in rows if x.get("event_id") == eid and x.get("action") == "dry_run_play")["wav"] == str(wavs["tern_error"])
+
+                # Hot-reload manifest: drop tern:command_finished & tern:needs_input -> verify semantic whitelist fallbacks
+                manifest_fb = {
+                    "tern:stop#0": manifest_5["tern:stop#0"],
+                    "tern:permission_prompt#0": manifest_5["tern:permission_prompt#0"],
+                    "tern:error#0": manifest_5["tern:error#0"],
+                }
+                time.sleep(0.05)
+                (cache_dir / "manifest.json").write_text(json.dumps(manifest_fb), encoding="utf-8")
+                for eid, src, ag, ev, expected_wav_key in (
+                    ("pfb-cmd-fin", "tern_command", "tern", "command_finished", "tern_stop"),
+                    ("pfb-ni", "tern_native", "goose", "needs_input", "tern_permission_prompt"),
+                    ("pfb-preq", "tern_native", "goose", "permission_request", "tern_permission_prompt"),
+                ):
+                    ctrl.send_json({"op": "emit", "event_id": eid, "source": src, "agent": ag, "event": ev, "session": eid, "tern_pane": "803", "sim_route": "airpods_ok"})
+                    _wait_mirror(ctrl, lambda x, e=eid: x.get("event_id") == e and x.get("verdict") == "dry_run_play", timeout=2.0, desc=f"fallback {eid}", collected=mirrors)
+                    rows = wait_for_log(log_path, lambda rs, e=eid: any(x.get("event_id") == e and x.get("action") == "dry_run_play" for x in rs), desc=f"log {eid}")
+                    assert next(x for x in rows if x.get("event_id") == eid and x.get("action") == "dry_run_play")["wav"] == str(wavs[expected_wav_key])
+
+            print("[PASS] T3.2: partial-pool readiness & strict semantic whitelist (command_failed -> tern:error only, never tern:stop)")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # T3.3: Low-F0 (< 200 Hz) tern:* clips are blocked by the F0 hard gate for readiness AND playback
+    with tempfile.TemporaryDirectory(prefix="vn-t03-lowf0-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        wav_low = cache_dir / "low.wav"
+        wav_low.write_bytes(b"RIFF")
+
+        manifest_low = {
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "cd", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "ni", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "pp", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            # Low-F0 clips (< 200 Hz) must be rejected at manifest load & never played via tern:* fallback
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "low_st", "wav": str(wav_low), "duration_s": 1.0, "f0_med_hz": 150.0},
+            "tern:command_failed#0": {"agent": "tern", "event": "command_failed", "voice": "default", "text": "low_cf", "wav": str(wav_low), "duration_s": 1.0, "f0_med_hz": 140.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest_low), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--holdback-ms", "50", "--lease-ttl-sec", "30.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            ping_low = send_uds(sock, {"agent": "claude", "event": "ping"})
+            assert ping_low["tern_pools_ready"] is False, ping_low
+            assert sorted(ping_low["tern_pools_available"]) == ["tern:command_finished", "tern:needs_input", "tern:permission_prompt"], ping_low
+
+            mirrors: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "t03-lowf0-1",
+                    "epoch": 1,
+                    "app_bundle_id": "so.stencil.tern",
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "clear",
+                })
+                ack_low = ctrl.recv_op("lease_ack")
+                assert ack_low["tern_pools_ready"] is False, ack_low
+                assert "tern:stop" not in ack_low["tern_pools_available"] and "tern:command_failed" not in ack_low["tern_pools_available"]
+
+                # Hook with tern_pane + tern_native + tern_command + tern_test hitting low-F0 tern:* pools all yield no_safe_clip
+                r_hk = send_uds(sock, {"agent": "goose", "event": "stop", "session": "low-hk", "tern_pane": "901", "sim_route": "airpods_ok"})
+                assert r_hk["status"] == "enqueued", r_hk
+                m_hk = _wait_mirror(ctrl, lambda x, eid=r_hk["event_id"]: x.get("event_id") == eid and x.get("verdict") in ("no_safe_clip", "dry_run_play"), desc="low-F0 hook stop", collected=mirrors)
+                assert m_hk["verdict"] == "no_safe_clip", m_hk
+
+                for eid, src, ag, ev in (
+                    ("low-nat-stop", "tern_native", "goose", "stop"),
+                    ("low-cmd-fail", "tern_command", "tern", "command_failed"),
+                    ("low-test-stop", "tern_test", "tern", "stop"),
+                ):
+                    ctrl.send_json({"op": "emit", "event_id": eid, "source": src, "agent": ag, "event": ev, "session": eid, "tern_pane": "902", "sim_route": "airpods_ok"})
+                    m = _wait_mirror(ctrl, lambda x, e=eid: x.get("event_id") == e and x.get("verdict") in ("no_safe_clip", "dry_run_play"), timeout=2.0, desc=f"low-F0 {eid}", collected=mirrors)
+                    assert m["verdict"] == "no_safe_clip", m
+
+            assert not any(r.get("action") == "dry_run_play" for r in read_logs(log_path)), "Low-F0 tern:* clip must never play!"
+            print("[PASS] T3.3: low-F0 (< 200 Hz) tern:* clips blocked by hard gate for readiness & fallback playback")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
 def main() -> None:
     os.environ.pop("VOICE_NOTIFY_SUMMARY", None)  # set when run inside a session that has the summary mod
     # 0. Static + unit checks
@@ -2916,6 +3345,9 @@ def main() -> None:
     check_hook_tern_pane_tagging()
     check_speak_policy_arbitration()
     check_dual_source_fusion_and_holdback()
+
+    # 2f. Ticket 03: Agent-neutral Tern fallback, strict semantic whitelist, 6-pool readiness & F0 gate
+    check_neutral_fallback_and_readiness()
 
     # 2c. Default route policy (no --require-headphones): speakers/HDMI/virtual outputs allowed when mic is idle,
     #     while mic busy/unknown still fail closed before TTS and post-synth.

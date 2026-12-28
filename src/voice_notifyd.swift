@@ -673,6 +673,7 @@ struct QueuedEvent {
     let event: String
     let session: String
     let ternPane: String?
+    let ternGoverned: Bool
     let leaseEpoch: Int?
     let crossSourceKey: CrossSourceKey?
     let nativeObserved: Bool
@@ -1575,19 +1576,54 @@ final class VoiceNotifyDaemon {
         return list[chosen]
     }
 
+    private func resolveTernClipLocked(event: String) -> CacheEntry? {
+        switch event {
+        case "command_failed":
+            return pickVariantLocked(poolKey: "tern:command_failed")
+                ?? pickVariantLocked(poolKey: "tern:error")
+        case "command_finished":
+            return pickVariantLocked(poolKey: "tern:command_finished")
+                ?? pickVariantLocked(poolKey: "tern:stop")
+        case "error":
+            return pickVariantLocked(poolKey: "tern:error")
+        case "permission_prompt", "permission_request":
+            return pickVariantLocked(poolKey: "tern:permission_prompt")
+        case "needs_input":
+            return pickVariantLocked(poolKey: "tern:needs_input")
+                ?? pickVariantLocked(poolKey: "tern:permission_prompt")
+        case "stop":
+            return pickVariantLocked(poolKey: "tern:stop")
+        default:
+            return nil
+        }
+    }
+
     private func resolveExactClip(agent: String, event: String) -> CacheEntry? {
         loadManifestIfNeeded(force: false)
         lock.lock()
         defer { lock.unlock() }
+        if agent == "tern" {
+            switch event {
+            case "command_failed", "command_finished", "error", "needs_input", "permission_prompt", "stop":
+                return pickVariantLocked(poolKey: "tern:\(event)")
+            case "permission_request":
+                return pickVariantLocked(poolKey: "tern:permission_prompt")
+            default:
+                return nil
+            }
+        }
         if let exact = pickVariantLocked(poolKey: "\(agent):\(event)") { return exact }
         if event == "permission_request", let p = pickVariantLocked(poolKey: "\(agent):permission_prompt") { return p }
         return nil
     }
 
-    private func resolveClip(agent: String, event: String) -> CacheEntry? {
+    private func resolveClip(agent: String, event: String, allowTernFallback: Bool) -> CacheEntry? {
         loadManifestIfNeeded(force: false)
         lock.lock()
         defer { lock.unlock() }
+        if agent == "tern" {
+            return resolveTernClipLocked(event: event)
+        }
         if let exact = pickVariantLocked(poolKey: "\(agent):\(event)") { return exact }
         if event == "permission_request", let p = pickVariantLocked(poolKey: "\(agent):permission_prompt") { return p }
         if event == "needs_input" {
@@ -1596,7 +1632,11 @@ final class VoiceNotifyDaemon {
         }
         if event == "error", let er = pickVariantLocked(poolKey: "\(agent):error") { return er }
         if let fallback = pickVariantLocked(poolKey: "\(agent):notification") { return fallback }
-        return pickVariantLocked(poolKey: "\(agent):stop")
+        if let stopClip = pickVariantLocked(poolKey: "\(agent):stop") { return stopClip }
+        if allowTernFallback {
+            return resolveTernClipLocked(event: event)
+        }
+        return nil
     }
 
     private func requestRuntimeTTS(_ item: QueuedEvent) -> RuntimeClip? {
@@ -2371,6 +2411,7 @@ final class VoiceNotifyDaemon {
         event: String,
         session: String,
         ternPane: String?,
+        ternGoverned: Bool,
         leaseEpoch: Int?,
         crossSourceKey: CrossSourceKey?,
         nativeObserved: Bool,
@@ -2415,6 +2456,7 @@ final class VoiceNotifyDaemon {
             event: event,
             session: session,
             ternPane: ternPane,
+            ternGoverned: ternGoverned,
             leaseEpoch: leaseEpoch,
             crossSourceKey: crossSourceKey,
             nativeObserved: nativeObserved,
@@ -2639,6 +2681,7 @@ final class VoiceNotifyDaemon {
                         event: hb.event,
                         session: hb.session,
                         ternPane: hb.ternPane,
+                        ternGoverned: true,
                         leaseEpoch: lease.epoch,
                         crossSourceKey: csKey,
                         nativeObserved: hb.nativeObserved,
@@ -2922,6 +2965,8 @@ final class VoiceNotifyDaemon {
                 case .suppress(let v, let r):
                     suppressedResult = (v, r)
                 case .allow:
+                    let isTernGoverned = (lease != nil)
+                        && (ternPane != nil || source == "tern_native" || source == "tern_command" || source == "tern_test")
                     commitOutcome = commitQueueAndDedupLocked(
                         eventId: eventId,
                         source: source,
@@ -2929,6 +2974,7 @@ final class VoiceNotifyDaemon {
                         event: event,
                         session: session,
                         ternPane: ternPane,
+                        ternGoverned: isTernGoverned,
                         leaseEpoch: lease?.epoch,
                         crossSourceKey: csKeyForCommit,
                         nativeObserved: nativeObserved,
@@ -3388,7 +3434,7 @@ final class VoiceNotifyDaemon {
                 source = "runtime"
                 cacheHit = rtClip.cacheHit
                 synthMs = rtClip.synthMs
-            } else if let clip = resolveClip(agent: item.agent, event: item.event), clip.f0_med_hz >= minF0Hz {
+            } else if let clip = resolveClip(agent: item.agent, event: item.event, allowTernFallback: item.ternGoverned), clip.f0_med_hz >= minF0Hz {
                 wavPath = clip.wav
                 voiceName = clip.voice
                 f0Med = clip.f0_med_hz
