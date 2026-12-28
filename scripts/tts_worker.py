@@ -1158,13 +1158,39 @@ class TTSWorker:
         self._last_variant[key] = picked
         return picked
 
+    def _normalize_identifier(self, raw: str, limit: int, fallback: str) -> str | None:
+        # Match Swift's scalar-level trim + ASCII control rejection (P1-01).
+        def _is_trim(ch: str) -> bool:
+            o = ord(ch)
+            return o <= 0x20 or o == 0x7F or o == 0x85 or ch.isspace()
+
+        start = 0
+        end = len(raw)
+        while start < end and _is_trim(raw[start]):
+            start += 1
+        while end > start and _is_trim(raw[end - 1]):
+            end -= 1
+        s = raw[start:end].lower()[:limit]
+        start2 = 0
+        end2 = len(s)
+        while start2 < end2 and _is_trim(s[start2]):
+            start2 += 1
+        while end2 > start2 and _is_trim(s[end2 - 1]):
+            end2 -= 1
+        out = s[start2:end2]
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in out):
+            return None
+        return out or fallback
+
     def _validate_synth_request(self, req: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
         raw_agent = req.get("agent", "agy")
         raw_event = req.get("event", "notification")
         if not isinstance(raw_agent, str) or not isinstance(raw_event, str):
             return None, "invalid_agent_or_event"
-        agent = raw_agent.strip().lower()[:32].strip() or "agy"
-        event = raw_event.strip().lower()[:40].strip() or "notification"
+        agent = self._normalize_identifier(raw_agent, 32, "agy")
+        event = self._normalize_identifier(raw_event, 40, "notification")
+        if agent is None or event is None:
+            return None, "invalid_agent_or_event"
 
         raw_voice = req.get("voice")
         if raw_voice is not None and raw_voice != "":

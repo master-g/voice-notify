@@ -3381,6 +3381,24 @@ def check_dual_source_fusion_and_holdback() -> None:
                 m_ns2 = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cyc-nat-sup2", desc="cycle native 2 suppressed", collected=mirrors)
                 assert m_ns2["verdict"] == "suppressed_dual_source", m_ns2
 
+                # --- Case 1b (P1-04): Consecutive hookless native Agents in SAME pane with FIXED session="tern:<pane>" ---
+                pane_native_gen = "42"
+                fixed_sess = f"tern:{pane_native_gen}"
+                ctrl.send_json({"op": "emit", "event_id": "p104-gen0-a", "source": "tern_native", "agent": "tern", "event": "stop", "session": fixed_sess, "tern_pane": pane_native_gen, "sim_route": "airpods_ok"})
+                m_g0a = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p104-gen0-a" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-04 gen0 native played", collected=mirrors)
+                assert m_g0a["verdict"] == "dry_run_play", m_g0a
+
+                # Same generation repeat with same fixed session MUST still be dedup_dropped by Layer 3
+                ctrl.send_json({"op": "emit", "event_id": "p104-gen0-dup", "source": "tern_native", "agent": "tern", "event": "stop", "session": fixed_sess, "tern_pane": pane_native_gen, "sim_route": "airpods_ok"})
+                m_g0dup = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p104-gen0-dup" and m.get("verdict") == "dedup_dropped", timeout=2.0, desc="P1-04 same-gen duplicate deduped", collected=mirrors)
+                assert m_g0dup["verdict"] == "dedup_dropped", m_g0dup
+
+                # Instance A exits -> pane_lifecycle(agent_exited) increments generation -> Instance B with SAME fixed session="tern:42" within 10s MUST speak!
+                ctrl.send_json({"op": "pane_lifecycle", "tern_pane": pane_native_gen, "kind": "agent_exited"})
+                ctrl.send_json({"op": "emit", "event_id": "p104-gen1-b", "source": "tern_native", "agent": "tern", "event": "stop", "session": fixed_sess, "tern_pane": pane_native_gen, "sim_route": "airpods_ok"})
+                m_g1b = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p104-gen1-b" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-04 gen1 new native instance played despite fixed session", collected=mirrors)
+                assert m_g1b["verdict"] == "dry_run_play", m_g1b
+
                 # --- Case 2: 800 ms consecutive same-source Hooks (Bash -> Edit) BOTH speak! ---
                 pane_tools = "501"
                 r_bash = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "tools-s1", "dedup_tool": "Bash", "tern_pane": pane_tools, "sim_route": "airpods_ok"})
@@ -4440,20 +4458,20 @@ def check_neutral_fallback_and_readiness() -> None:
                 time.sleep(0.05)
             assert os.path.exists(sock)
 
-            # P1-R07: No active lease -> padded/mixed-case/33-char truncated "tern" + 28 spaces + "x" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
+            # P1-R07 + P1-01: No active lease -> padded/mixed-case/33-char truncated & U+001C..U+001F control-whitespace "tern" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
             trunc_escape = "tern" + (" " * 28) + "x"
             assert len(trunc_escape) == 33
-            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  ", trunc_escape):
+            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  ", trunc_escape, "tern\u001c", "tern\u001d", "tern\u001e", "tern\u001f"):
                 r_pad = send_uds(sock, {"agent": raw_ag, "event": "stop", "session": f"r07-nl-{repr(raw_ag)}", "sim_route": "airpods_ok"})
                 assert r_pad["status"] == "enqueued", r_pad
                 rows_r07 = wait_for_log(
                     log_path,
                     lambda rs, eid=r_pad["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
-                    desc=f"P1-R07 unleased {raw_ag!r} blocked",
+                    desc=f"P1-R07/P1-01 unleased {raw_ag!r} blocked",
                 )
                 r07_row = next(x for x in rows_r07 if x.get("event_id") == r_pad["event_id"] and x.get("action") == "no_safe_clip")
-                assert r07_row.get("agent") == "tern", f"P1-R07 expected normalized agent=='tern', got {r07_row}"
-            assert len(mock_tts.requests) == 0, f"P1-R07: padded/truncated 'tern' bypassed namespace gate and called TTS: {mock_tts.requests}"
+                assert r07_row.get("agent") == "tern", f"P1-R07/P1-01 expected normalized agent=='tern', got {r07_row}"
+            assert len(mock_tts.requests) == 0, f"P1-R07/P1-01: padded/control/truncated 'tern' bypassed namespace gate and called TTS: {mock_tts.requests}"
 
             mirrors_r08: list[dict] = []
             with ControlClient(sock) as ctrl:
@@ -4468,18 +4486,18 @@ def check_neutral_fallback_and_readiness() -> None:
                 })
                 assert ctrl.recv_op("lease_ack")["status"] == "ok"
 
-                # P1-R07 with active lease but NO tern_pane -> external padded & 33-char truncated "tern" still blocked (even with text!)
-                for raw_ext_ag, sid in ((" tern ", "r07-ext-txt"), (trunc_escape, "r07-ext-trunc-txt")):
+                # P1-R07 + P1-01 with active lease but NO tern_pane -> external padded, 33-char truncated, and U+001C..U+001F "tern" still blocked (even with text!)
+                for raw_ext_ag, sid in ((" tern ", "r07-ext-txt"), (trunc_escape, "r07-ext-trunc-txt"), ("tern\u001c", "r01-ext-fs"), ("tern\u001f", "r01-ext-us")):
                     r_pad_ext = send_uds(sock, {"agent": raw_ext_ag, "event": "stop", "text": "spoof", "session": sid, "sim_route": "airpods_ok"})
                     assert r_pad_ext["status"] == "enqueued", r_pad_ext
                     rows_r07e = wait_for_log(
                         log_path,
                         lambda rs, eid=r_pad_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
-                        desc=f"P1-R07 external {raw_ext_ag!r} with text blocked",
+                        desc=f"P1-R07/P1-01 external {raw_ext_ag!r} with text blocked",
                     )
                     r07e_row = next(x for x in rows_r07e if x.get("event_id") == r_pad_ext["event_id"] and x.get("action") == "no_safe_clip")
                     assert r07e_row.get("agent") == "tern", r07e_row
-                assert len(mock_tts.requests) == 0, f"P1-R07: external padded/truncated 'tern' with text called TTS: {mock_tts.requests}"
+                assert len(mock_tts.requests) == 0, f"P1-R07/P1-01: external padded/control/truncated 'tern' with text called TTS: {mock_tts.requests}"
 
                 # P1-R08 (1): Missing tern:command_failed, tern:error present -> MUST use static tern:error with ZERO TTS calls!
                 ctrl.send_json({

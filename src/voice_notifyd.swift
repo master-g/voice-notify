@@ -826,18 +826,51 @@ private func exactBool(_ value: Any?) -> Bool? {
     return num.boolValue
 }
 
-private func normalizeAgentName(_ raw: String?, fallback: String = "claude") -> String {
+private func isIdentifierTrimScalar(_ scalar: Unicode.Scalar) -> Bool {
+    let v = scalar.value
+    if v <= 0x20 || v == 0x7F || v == 0x85 {
+        return true
+    }
+    return scalar.properties.isWhitespace || CharacterSet.whitespacesAndNewlines.contains(scalar)
+}
+
+private func normalizeIdentifierScalar(_ raw: String?, maxScalars: Int, fallback: String) -> String {
     guard let s = raw else { return fallback }
-    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let normalized = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return normalized.isEmpty ? fallback : normalized
+    var scalars = Array(s.unicodeScalars)
+    while let first = scalars.first, isIdentifierTrimScalar(first) {
+        scalars.removeFirst()
+    }
+    while let last = scalars.last, isIdentifierTrimScalar(last) {
+        scalars.removeLast()
+    }
+    if scalars.isEmpty {
+        return fallback
+    }
+    // Lowercase and truncate strictly by Unicode scalar count (matching Python str[:N])
+    let lowerScalars = Array(String(String.UnicodeScalarView(scalars)).lowercased().unicodeScalars)
+    var sliced = Array(lowerScalars.prefix(maxScalars))
+    while let first = sliced.first, isIdentifierTrimScalar(first) {
+        sliced.removeFirst()
+    }
+    while let last = sliced.last, isIdentifierTrimScalar(last) {
+        sliced.removeLast()
+    }
+    if sliced.isEmpty {
+        return fallback
+    }
+    return String(String.UnicodeScalarView(sliced))
+}
+
+private func hasDisallowedControlScalar(_ s: String) -> Bool {
+    return s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+}
+
+private func normalizeAgentName(_ raw: String?, fallback: String = "claude") -> String {
+    return normalizeIdentifierScalar(raw, maxScalars: 32, fallback: fallback)
 }
 
 private func normalizeEventName(_ raw: String?, fallback: String = "notification") -> String {
-    guard let s = raw else { return fallback }
-    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let normalized = String(trimmed.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines)
-    return normalized.isEmpty ? fallback : normalized
+    return normalizeIdentifierScalar(raw, maxScalars: 40, fallback: fallback)
 }
 
 private func normalizeTernPane(_ raw: Any?) -> String? {
@@ -1812,6 +1845,9 @@ final class VoiceNotifyDaemon {
         if item.agent == "tern" && !item.ternGoverned {
             return nil
         }
+        if hasDisallowedControlScalar(item.agent) || hasDisallowedControlScalar(item.event) {
+            return nil
+        }
         guard useTTS, access(ttsSockPath, F_OK) == 0 else { return nil }
         var req: [String: Any] = [
             "op": "synthesize",
@@ -1909,6 +1945,14 @@ final class VoiceNotifyDaemon {
         let active = !activeLeases.isEmpty
         cond.unlock()
         return active
+    }
+
+    private func activeLeaseSnapshot() -> (active: Bool, connId: String?, sessionId: UInt64?) {
+        cond.lock()
+        let lease = activeLeases["tern"] ?? activeLeases.values.first
+        let res = (lease != nil, lease?.connId, lease?.sessionId)
+        cond.unlock()
+        return res
     }
 
     private func currentLiveControlFDs() -> Int {
@@ -2937,15 +2981,25 @@ final class VoiceNotifyDaemon {
         project: String?,
         dedupTool: String?,
         text: String?,
-        isQuestion: Bool
+        isQuestion: Bool,
+        executionGeneration: Int? = nil
     ) -> (dedupKey: String, genericKey: String?, lookupKey: String) {
         if source == "tern_test" {
             let k = "tern_test|\(eventId)"
             return (k, nil, k)
         }
-        let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(dedupTool ?? "")|\(text ?? "")"
+        // P1-04: Scope tern_native Layer 3 identity to the daemon-authoritative execution generation
+        // so consecutive hookless native Agent instances in the same pane (fixed session="tern:<pane>")
+        // are not falsely dropped within the 10 s dedup window after pane_lifecycle(agent_exited).
+        let effectiveSession: String
+        if source == "tern_native", let gen = executionGeneration {
+            effectiveSession = "\(session)#gen:\(gen)"
+        } else {
+            effectiveSession = session
+        }
+        let dedupKey = "\(agent)|\(effectiveSession)|\(event)|\(project ?? "")|\(dedupTool ?? "")|\(text ?? "")"
         let isPermission = event == "permission_prompt" || event == "permission_request"
-        let genericKey = (isPermission && (text ?? "").isEmpty) || isQuestion ? "\(agent)|\(session)|permission" : nil
+        let genericKey = (isPermission && (text ?? "").isEmpty) || isQuestion ? "\(agent)|\(effectiveSession)|permission" : nil
         let lookupKey = isPermission && (dedupTool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
         return (dedupKey, genericKey, lookupKey)
     }
@@ -3067,6 +3121,7 @@ final class VoiceNotifyDaemon {
     ) -> EnqueueCommitOutcome {
         let itemEnqueuedAt = enqueuedAt ?? now
         let prio = eventPriority(event)
+        let nativeGen: Int? = (source == "tern_native") ? (crossSourceKey?.generation ?? ternPane.map { paneGenerations[$0] ?? 0 }) : nil
         let (dedupKey, genericKey, lookupKey) = computeLayer3DedupKeys(
             source: source,
             eventId: eventId,
@@ -3076,7 +3131,8 @@ final class VoiceNotifyDaemon {
             project: project,
             dedupTool: dedupTool,
             text: text,
-            isQuestion: isQuestion
+            isQuestion: isQuestion,
+            executionGeneration: nativeGen
         )
         let window = effectiveDedupWindow(for: event)
 
@@ -3258,7 +3314,7 @@ final class VoiceNotifyDaemon {
                 ])
                 emitMirrorForItem(victim, verdict: "overflow_dropped", reason: "queue_evicted", eventSeq: evictedSeq)
             }
-            logAsync([
+            var enqLog: [String: Any] = [
                 "action": "enqueued",
                 "event_id": item.eventId,
                 "agent": item.agent,
@@ -3266,7 +3322,15 @@ final class VoiceNotifyDaemon {
                 "session": item.session,
                 "source": item.source,
                 "effective_dry_run": item.dryRun,
-            ])
+                "tern_governed": item.ternGoverned,
+            ]
+            if let pane = item.ternPane {
+                enqLog["tern_pane"] = pane
+            }
+            if let lsid = item.leaseSessionId {
+                enqLog["lease_session_id"] = lsid
+            }
+            logAsync(enqLog)
             emitMirrorForItem(item, verdict: "enqueued", reason: "enqueued", eventSeq: eventSeq)
             return "enqueued"
         }
@@ -3897,7 +3961,8 @@ final class VoiceNotifyDaemon {
         if event == "ping" {
             let (_, snap) = refreshRouteAndPoolSnapshotSync()
             let r = snap.route
-            let resp: [String: Any] = [
+            let leaseSnap = activeLeaseSnapshot()
+            var resp: [String: Any] = [
                 "status": "ok",
                 "output": r["output"] ?? "",
                 "transport": r["transport"] ?? "unknown",
@@ -3912,11 +3977,17 @@ final class VoiceNotifyDaemon {
                 "allow_sim_route": allowSimRoute,
                 "require_headphones": requireHeadphones,
                 "bridge_protocol": bridgeProtocolVersion,
-                "lease_active": hasActiveLease(),
+                "lease_active": leaseSnap.active,
                 "live_control_fds": currentLiveControlFDs(),
                 "tern_pools_ready": snap.ternReady,
                 "tern_pools_available": snap.ternAvailable,
             ]
+            if let cid = leaseSnap.connId {
+                resp["lease_conn_id"] = cid
+            }
+            if let sid = leaseSnap.sessionId {
+                resp["lease_session_id"] = sid
+            }
             let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
             return out + "\n"
         }
@@ -4496,7 +4567,7 @@ final class VoiceNotifyDaemon {
 
             // Defense-in-depth for H1 & --dry-run-all: simulated routes or global dry-run can NEVER invoke real audio playback.
             if isEffectiveDryRun {
-                log([
+                var dryLog: [String: Any] = [
                     "action": "dry_run_play",
                     "event_id": item.eventId,
                     "agent": item.agent,
@@ -4511,7 +4582,15 @@ final class VoiceNotifyDaemon {
                     "cache_hit": cacheHit,
                     "synth_ms": synthMs,
                     "effective_dry_run": true,
-                ])
+                    "tern_governed": item.ternGoverned,
+                ]
+                if let pane = item.ternPane {
+                    dryLog["tern_pane"] = pane
+                }
+                if let lsid = item.leaseSessionId {
+                    dryLog["lease_session_id"] = lsid
+                }
+                log(dryLog)
                 emitMirrorForItem(item, verdict: "dry_run_play", reason: postReason)
                 continue
             }
@@ -5150,13 +5229,16 @@ final class VoiceNotifyDaemon {
             return 1
         }
 
-        // --- Test 5: P1-R07 post-truncation trim prevents trailing whitespace escaping reserved "tern" namespace ---
+        // --- Test 5: P1-R07 + P1-01 post-truncation scalar trim & ASCII control/whitespace parity ---
         let padded33 = "tern" + String(repeating: " ", count: 28) + "x"
         let paddedMixed33 = "  TeRn" + String(repeating: "\t", count: 28) + "z"
+        let ctrlSpaced = ["tern\u{001C}", "tern\u{001D}", "tern\u{001E}", "tern\u{001F}", "\u{001C}TeRn\u{001F}"]
         guard normalizeAgentName(padded33) == "tern",
               normalizeAgentName(paddedMixed33) == "tern",
+              ctrlSpaced.allSatisfy({ normalizeAgentName($0) == "tern" }),
+              hasDisallowedControlScalar("te\u{001C}rn"),
               normalizeEventName("stop" + String(repeating: " ", count: 36) + "x") == "stop" else {
-            fputs("[FAIL] self-test-concurrency(P1-R07): post-truncation trim failed: got \(normalizeAgentName(padded33)) / \(normalizeAgentName(paddedMixed33))\n", stderr)
+            fputs("[FAIL] self-test-concurrency(P1-R07/P1-01): identifier normalization failed\n", stderr)
             return 1
         }
 
