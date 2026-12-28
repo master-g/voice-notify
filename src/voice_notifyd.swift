@@ -733,6 +733,7 @@ struct QueuedEvent {
     let dedupTool: String?
     let text: String?
     let enqueuedAt: TimeInterval
+    let dedupStamp: TimeInterval
     let simulatedRoute: String?
     let simulatedRoutePost: String?
     let dryRun: Bool
@@ -774,7 +775,6 @@ let maxCrossSourceRecent = 256
 let maxPendingCandidatesPerKey = 4
 let maxPendingCrossSourceCandidates = 64
 let maxPendingHoldbacks = 128
-let maxEventSeqEntries = 1024
 let maxTrackedPanes = 1024
 let maxControlSessions = 8
 let maxMirrorQueueItems = 64
@@ -828,13 +828,15 @@ private func exactBool(_ value: Any?) -> Bool? {
 
 private func normalizeAgentName(_ raw: String?, fallback: String = "claude") -> String {
     guard let s = raw else { return fallback }
-    let normalized = String(s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(32))
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
     return normalized.isEmpty ? fallback : normalized
 }
 
 private func normalizeEventName(_ raw: String?, fallback: String = "notification") -> String {
     guard let s = raw else { return fallback }
-    let normalized = String(s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(40))
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized = String(trimmed.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines)
     return normalized.isEmpty ? fallback : normalized
 }
 
@@ -1443,6 +1445,7 @@ final class VoiceNotifyDaemon {
     let dryRunAll: Bool
     let leaseTTLSec: TimeInterval
     let holdbackMs: Int
+    let dedupWindowOverrideSec: TimeInterval?
     let requireHeadphones: Bool
     let manifestPath: String
     let logPath: String
@@ -1472,6 +1475,7 @@ final class VoiceNotifyDaemon {
         dryRunAll: Bool = false,
         leaseTTLSec: TimeInterval = defaultLeaseTTLSec,
         holdbackMs: Int = defaultHoldbackMs,
+        dedupWindowOverrideSec: TimeInterval? = nil,
         requireHeadphones: Bool = false
     ) {
         self.baseDir = baseDir
@@ -1484,6 +1488,7 @@ final class VoiceNotifyDaemon {
         self.dryRunAll = dryRunAll
         self.leaseTTLSec = leaseTTLSec
         self.holdbackMs = max(0, holdbackMs)
+        self.dedupWindowOverrideSec = dedupWindowOverrideSec
         self.requireHeadphones = requireHeadphones
         self.manifestPath = "\(baseDir)/cache/manifest.json"
         self.logPath = "\(baseDir)/logs/daemon.jsonl"
@@ -1542,8 +1547,8 @@ final class VoiceNotifyDaemon {
     private var pendingCrossSourceCandidates: [CrossSourceKey: [PendingCrossSourceCandidate]] = [:]
     private var pendingHoldbacks: [UInt64: PendingHoldback] = [:]
     private var nextHoldbackID: UInt64 = 1
-    private var eventSeqByID: [String: UInt64] = [:]
-    private var eventSeqOrder: [String] = []
+    private var nextMirrorEventSeq: UInt64 = 0
+    private var lastDedupStamp: TimeInterval = 0
     // Accessed strictly on `controlQueue`:
     private var controlSessions: [UInt64: LeaseSession] = [:]
 
@@ -1929,25 +1934,22 @@ final class VoiceNotifyDaemon {
         return seq
     }
 
-    private func nextEventSeqLocked(for eventId: String) -> UInt64 {
-        let next = (eventSeqByID[eventId] ?? 0) + 1
-        if eventSeqByID[eventId] == nil {
-            eventSeqOrder.append(eventId)
+    private func effectiveDedupWindow(for event: String) -> TimeInterval {
+        if let ov = dedupWindowOverrideSec, ov > 0 {
+            return ov
         }
-        eventSeqByID[eventId] = next
-        if eventSeqByID.count > maxEventSeqEntries {
-            let overflow = eventSeqByID.count - maxEventSeqEntries
-            for _ in 0..<overflow where !eventSeqOrder.isEmpty {
-                let oldId = eventSeqOrder.removeFirst()
-                eventSeqByID.removeValue(forKey: oldId)
-            }
-        }
-        return next
+        return dedupWindow(for: event)
     }
 
-    private func allocateEventSeq(for eventId: String) -> UInt64 {
+    /// P1-R09: Daemon-global monotonic sequence number (O(1) memory, never evicted or reset).
+    private func nextEventSeqLocked() -> UInt64 {
+        nextMirrorEventSeq += 1
+        return nextMirrorEventSeq
+    }
+
+    private func allocateEventSeq() -> UInt64 {
         cond.lock()
-        let seq = nextEventSeqLocked(for: eventId)
+        let seq = nextEventSeqLocked()
         cond.unlock()
         return seq
     }
@@ -2974,7 +2976,7 @@ final class VoiceNotifyDaemon {
                 }
                 let removedHBs = extractHoldbacksLocked { $0.ternPane == p && $0.generation < nextGen }
                 for hb in removedHBs {
-                    cancelledHoldbacks.append((hb, nextEventSeqLocked(for: hb.eventId)))
+                    cancelledHoldbacks.append((hb, nextEventSeqLocked()))
                 }
                 prunePaneGenerationsLocked()
             }
@@ -3076,11 +3078,15 @@ final class VoiceNotifyDaemon {
             text: text,
             isQuestion: isQuestion
         )
-        let window = dedupWindow(for: event)
+        let window = effectiveDedupWindow(for: event)
 
         if source != "tern_test", let last = recentKeys[lookupKey], now - last < window {
-            return .dedupDropped(eventSeq: nextEventSeqLocked(for: eventId))
+            return .dedupDropped(eventSeq: nextEventSeqLocked())
         }
+
+        // P1-R05: Separate Layer 3 dedup arbitration timestamp (replay/commit time) from
+        // original event arrival timestamp `itemEnqueuedAt` (used strictly for 60s TTL & FIFO).
+        let dedupStamp: TimeInterval = (source != "tern_test") ? max(now, lastDedupStamp.nextUp) : now
 
         let item = QueuedEvent(
             eventId: eventId,
@@ -3107,6 +3113,7 @@ final class VoiceNotifyDaemon {
             dedupTool: dedupTool,
             text: text,
             enqueuedAt: itemEnqueuedAt,
+            dedupStamp: dedupStamp,
             simulatedRoute: simulatedRoute,
             simulatedRoutePost: simulatedRoutePost,
             dryRun: dryRun
@@ -3122,7 +3129,7 @@ final class VoiceNotifyDaemon {
                 let victim = queue[victimIdx]
                 if item.priority >= victim.priority {
                     queue.remove(at: victimIdx)
-                    for key in [victim.dedupKey, victim.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == victim.enqueuedAt {
+                    for key in [victim.dedupKey, victim.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == victim.dedupStamp {
                         recentKeys.removeValue(forKey: key)
                     }
                     if let vcs = victim.crossSourceKey {
@@ -3132,10 +3139,10 @@ final class VoiceNotifyDaemon {
                         removePendingCandidatesLocked(for: vcs, blockingEventId: victim.eventId)
                     }
                     evictedVictim = victim
-                    evictedSeq = nextEventSeqLocked(for: victim.eventId)
+                    evictedSeq = nextEventSeqLocked()
                     queue.append(item)
                 } else {
-                    return .overflowDropped(prio: item.priority, eventSeq: nextEventSeqLocked(for: eventId))
+                    return .overflowDropped(prio: item.priority, eventSeq: nextEventSeqLocked())
                 }
             }
         } else {
@@ -3143,9 +3150,12 @@ final class VoiceNotifyDaemon {
         }
 
         if source != "tern_test" {
+            lastDedupStamp = dedupStamp
             pruneRecentKeysLocked(now: now)
-            recentKeys[dedupKey] = itemEnqueuedAt
-            if let genericKey = genericKey { recentKeys[genericKey] = itemEnqueuedAt }
+            recentKeys[dedupKey] = max(recentKeys[dedupKey] ?? 0, dedupStamp)
+            if let genericKey = genericKey {
+                recentKeys[genericKey] = max(recentKeys[genericKey] ?? 0, dedupStamp)
+            }
         }
         if let csKey = crossSourceKey {
             pruneCrossSourceRecentLocked(now: now)
@@ -3156,7 +3166,7 @@ final class VoiceNotifyDaemon {
                 confirmed: false
             )
         }
-        let enqueuedSeq = nextEventSeqLocked(for: item.eventId)
+        let enqueuedSeq = nextEventSeqLocked()
         cond.signal()
         return .enqueued(item: item, eventSeq: enqueuedSeq, evicted: evictedVictim, evictedSeq: evictedSeq)
     }
@@ -3288,12 +3298,12 @@ final class VoiceNotifyDaemon {
 
         let curGen = paneGenerations[hb.ternPane] ?? 0
         if curGen != hb.generation {
-            suppressed = ("suppressed_dual_source", "instance_switched", nextEventSeqLocked(for: hb.eventId))
+            suppressed = ("suppressed_dual_source", "instance_switched", nextEventSeqLocked())
         } else {
             if hb.semanticClass != "error" {
                 let hk = HookInstanceKey(ternPane: hb.ternPane, generation: curGen, agent: hb.agent, semanticClass: hb.semanticClass)
                 if let ts = hookBackedInstances[hk], now - ts < hookBackedTTLSec {
-                    suppressed = ("suppressed_dual_source", "hook_backed_instance", nextEventSeqLocked(for: hb.eventId))
+                    suppressed = ("suppressed_dual_source", "hook_backed_instance", nextEventSeqLocked())
                 }
             }
             let csKey = CrossSourceKey(ternPane: hb.ternPane, generation: curGen, semanticClass: hb.semanticClass)
@@ -3301,7 +3311,7 @@ final class VoiceNotifyDaemon {
                let existing = crossSourceRecent[csKey],
                existing.source != hb.source,
                now - existing.recordedAt < crossSourceDedupWindowSec {
-                suppressed = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked(for: hb.eventId))
+                suppressed = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked())
             }
             if suppressed == nil {
                 let effectiveFrontmost: String?
@@ -3328,7 +3338,7 @@ final class VoiceNotifyDaemon {
                 )
                 switch polDecision {
                 case .suppress(let v, let r):
-                    suppressed = (v, r, nextEventSeqLocked(for: hb.eventId))
+                    suppressed = (v, r, nextEventSeqLocked())
                 case .allow:
                     commitOutcome = commitQueueAndDedupLocked(
                         eventId: hb.eventId,
@@ -3524,7 +3534,7 @@ final class VoiceNotifyDaemon {
             if semClass != "error" {
                 let hk = HookInstanceKey(ternPane: pane, generation: effGen, agent: agent, semanticClass: semClass)
                 if let ts = hookBackedInstances[hk], now - ts < hookBackedTTLSec {
-                    suppressedResult = ("suppressed_dual_source", "hook_backed_instance", nextEventSeqLocked(for: eventId))
+                    suppressedResult = ("suppressed_dual_source", "hook_backed_instance", nextEventSeqLocked())
                 }
             }
 
@@ -3534,7 +3544,7 @@ final class VoiceNotifyDaemon {
                let existing = crossSourceRecent[csKey],
                existing.source != source,
                now - existing.recordedAt < crossSourceDedupWindowSec {
-                suppressedResult = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked(for: eventId))
+                suppressedResult = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked())
             }
 
             // 3. Schedule Dual-Source Holdback (default 400 ms)
@@ -3542,7 +3552,7 @@ final class VoiceNotifyDaemon {
                 if pendingHoldbacks.count >= maxPendingHoldbacks {
                     if let oldest = pendingHoldbacks.values.min(by: { $0.createdAt < $1.createdAt }) {
                         pendingHoldbacks.removeValue(forKey: oldest.holdbackId)
-                        cancelledHoldbacks.append((oldest, nextEventSeqLocked(for: oldest.eventId)))
+                        cancelledHoldbacks.append((oldest, nextEventSeqLocked()))
                     }
                 }
                 let hbId = nextHoldbackID
@@ -3621,7 +3631,7 @@ final class VoiceNotifyDaemon {
                         && hb.semanticClass == semClass
                 }
                 for hb in matched {
-                    cancelledHoldbacks.append((hb, nextEventSeqLocked(for: hb.eventId)))
+                    cancelledHoldbacks.append((hb, nextEventSeqLocked()))
                     if hb.nativeObserved {
                         nativeObserved = true
                         if hb.nativeNotificationClass != "none" {
@@ -3646,7 +3656,7 @@ final class VoiceNotifyDaemon {
                     )
                     switch arrivalPolicy {
                     case .suppress(let v, let r):
-                        suppressedResult = (v, r, nextEventSeqLocked(for: eventId))
+                        suppressedResult = (v, r, nextEventSeqLocked())
                     case .allow:
                         // P1-R05: Save bounded per-key candidate list keyed by Layer 3 dedupKey (max 4/key, 64 total)
                         // so sequential Bash & Edit permission Hooks never overwrite each other.
@@ -3694,7 +3704,7 @@ final class VoiceNotifyDaemon {
                             )
                             insertPendingCandidateLocked(candidate, now: now)
                         }
-                        suppressedResult = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked(for: eventId))
+                        suppressedResult = ("suppressed_dual_source", "cross_source_dedup", nextEventSeqLocked())
                     }
                 } else {
                     csKeyForCommit = csKey
@@ -3711,7 +3721,7 @@ final class VoiceNotifyDaemon {
                 )
                 switch polDecision {
                 case .suppress(let v, let r):
-                    suppressedResult = (v, r, nextEventSeqLocked(for: eventId))
+                    suppressedResult = (v, r, nextEventSeqLocked())
                 case .allow:
                     commitOutcome = commitQueueAndDedupLocked(
                         eventId: eventId,
@@ -3931,7 +3941,7 @@ final class VoiceNotifyDaemon {
 
     private func rollbackDedupKeys(for item: QueuedEvent) {
         cond.lock()
-        for key in [item.dedupKey, item.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == item.enqueuedAt {
+        for key in [item.dedupKey, item.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == item.dedupStamp {
             recentKeys.removeValue(forKey: key)
         }
         if let csKey = item.crossSourceKey {
@@ -4026,7 +4036,7 @@ final class VoiceNotifyDaemon {
             )
             switch pol {
             case .suppress(let v, let r):
-                suppressedReplays.append((cand, v, r, nextEventSeqLocked(for: cand.eventId)))
+                suppressedReplays.append((cand, v, r, nextEventSeqLocked()))
             case .allow:
                 let outcome = commitQueueAndDedupLocked(
                     eventId: cand.eventId,
@@ -4098,14 +4108,16 @@ final class VoiceNotifyDaemon {
 
         for entry in replayedOutcomes {
             let cand = entry.cand
-            logAsync([
-                "action": "cross_source_candidate_requeued",
-                "event_id": cand.eventId,
-                "replaced_event_id": item.eventId,
-                "agent": cand.agent,
-                "ev": cand.event,
-                "tern_pane": cand.ternPane,
-            ])
+            if case .enqueued = entry.outcome {
+                logAsync([
+                    "action": "cross_source_candidate_requeued",
+                    "event_id": cand.eventId,
+                    "replaced_event_id": item.eventId,
+                    "agent": cand.agent,
+                    "ev": cand.event,
+                    "tern_pane": cand.ternPane,
+                ])
+            }
             _ = emitCommitOutcome(
                 entry.outcome,
                 ternGoverned: true,
@@ -4340,7 +4352,7 @@ final class VoiceNotifyDaemon {
     }
 
     private func emitMirrorForItem(_ item: QueuedEvent, verdict: String, reason: String, eventSeq: UInt64? = nil) {
-        let seq = eventSeq ?? allocateEventSeq(for: item.eventId)
+        let seq = eventSeq ?? allocateEventSeq()
         broadcastMirrorEvent(
             ternGoverned: item.ternGoverned,
             leaseClient: item.leaseClient,
@@ -4650,6 +4662,7 @@ final class VoiceNotifyDaemon {
             dedupTool: nil,
             text: "SECRET_SHOULD_NOT_MIRROR",
             enqueuedAt: now,
+            dedupStamp: now,
             simulatedRoute: nil,
             simulatedRoutePost: nil,
             dryRun: true
@@ -4988,6 +5001,176 @@ final class VoiceNotifyDaemon {
             return 1
         }
 
+        // --- Test 4: P1-R05 replay dedup time separated from 60s TTL (real 12s window, 15s wait, 61s TTL expiry) ---
+        let p5Now = monotonicNow()
+        let p5Pane = "9901"
+        let p5CSKey = CrossSourceKey(ternPane: p5Pane, generation: 0, semanticClass: "attention")
+        let p5Blocker = QueuedEvent(
+            eventId: "p5-native-noclip",
+            source: "tern_native",
+            agent: "goose",
+            event: "permission_prompt",
+            session: "p5-nat",
+            ternPane: p5Pane,
+            ternGoverned: true,
+            leaseClient: "tern",
+            leaseSessionId: 3,
+            leaseEpoch: 3,
+            crossSourceKey: p5CSKey,
+            nativeObserved: true,
+            nativeNotificationClass: "needs_attention",
+            commandName: nil,
+            tookMs: nil,
+            exitStatus: nil,
+            dedupKey: "goose|p5-nat|permission_prompt|||",
+            genericDedupKey: "goose|p5-nat|permission",
+            priority: 3,
+            project: nil,
+            tool: nil,
+            dedupTool: nil,
+            text: nil,
+            enqueuedAt: p5Now - 16.0,
+            dedupStamp: p5Now - 16.0,
+            simulatedRoute: "airpods_ok",
+            simulatedRoutePost: nil,
+            dryRun: true
+        )
+        let p5Cand1 = PendingCrossSourceCandidate(
+            blockingEventId: p5Blocker.eventId,
+            leaseClient: "tern",
+            leaseSessionId: 3,
+            leaseEpoch: 3,
+            eventId: "p5-hk-bash",
+            source: "hook",
+            agent: "claude",
+            event: "permission_prompt",
+            session: "p5-sess",
+            ternPane: p5Pane,
+            generation: 0,
+            crossSourceKey: p5CSKey,
+            dedupKey: "claude|p5-sess|permission_prompt||Bash|",
+            nativeObserved: false,
+            nativeNotificationClass: "none",
+            commandName: nil,
+            tookMs: nil,
+            exitStatus: nil,
+            project: nil,
+            tool: nil,
+            dedupTool: "Bash",
+            text: nil,
+            isQuestion: false,
+            simulatedRoute: "airpods_ok",
+            simulatedRoutePost: nil,
+            simFrontmost: .none,
+            dryRun: true,
+            enqueuedAt: p5Now - 15.0
+        )
+        let p5Cand2 = PendingCrossSourceCandidate(
+            blockingEventId: p5Blocker.eventId,
+            leaseClient: "tern",
+            leaseSessionId: 3,
+            leaseEpoch: 3,
+            eventId: "p5-hk-toolless",
+            source: "hook",
+            agent: "claude",
+            event: "permission_prompt",
+            session: "p5-sess",
+            ternPane: p5Pane,
+            generation: 0,
+            crossSourceKey: p5CSKey,
+            dedupKey: "claude|p5-sess|permission_prompt|||",
+            nativeObserved: false,
+            nativeNotificationClass: "none",
+            commandName: nil,
+            tookMs: nil,
+            exitStatus: nil,
+            project: nil,
+            tool: nil,
+            dedupTool: nil,
+            text: nil,
+            isQuestion: false,
+            simulatedRoute: "airpods_ok",
+            simulatedRoutePost: nil,
+            simFrontmost: .none,
+            dryRun: true,
+            enqueuedAt: p5Now - 14.5
+        )
+        let p5CandExpired = PendingCrossSourceCandidate(
+            blockingEventId: p5Blocker.eventId,
+            leaseClient: "tern",
+            leaseSessionId: 3,
+            leaseEpoch: 3,
+            eventId: "p5-hk-expired",
+            source: "hook",
+            agent: "claude",
+            event: "permission_prompt",
+            session: "p5-sess-exp",
+            ternPane: p5Pane,
+            generation: 0,
+            crossSourceKey: p5CSKey,
+            dedupKey: "claude|p5-sess-exp|permission_prompt||Edit|",
+            nativeObserved: false,
+            nativeNotificationClass: "none",
+            commandName: nil,
+            tookMs: nil,
+            exitStatus: nil,
+            project: nil,
+            tool: nil,
+            dedupTool: "Edit",
+            text: nil,
+            isQuestion: false,
+            simulatedRoute: "airpods_ok",
+            simulatedRoutePost: nil,
+            simFrontmost: .none,
+            dryRun: true,
+            enqueuedAt: p5Now - 61.0
+        )
+        cond.lock()
+        queue.removeAll()
+        recentKeys.removeAll()
+        crossSourceRecent[p5CSKey] = CrossSourceEntry(eventId: p5Blocker.eventId, source: "tern_native", recordedAt: p5Now - 16.0, confirmed: false)
+        pendingCrossSourceCandidates[p5CSKey] = [p5Cand1, p5Cand2, p5CandExpired]
+        cond.unlock()
+
+        rollbackCrossSourceAndRequeueCandidate(for: p5Blocker)
+
+        cond.lock()
+        let p5Queued = queue
+        let p5GenericStamp = recentKeys["claude|p5-sess|permission"]
+        queue.removeAll()
+        cond.unlock()
+
+        guard p5Queued.count == 1,
+              p5Queued[0].eventId == "p5-hk-bash",
+              abs(p5Queued[0].enqueuedAt - (p5Now - 15.0)) < 0.001,
+              p5Queued[0].dedupStamp >= p5Now,
+              let gStamp = p5GenericStamp,
+              gStamp == p5Queued[0].dedupStamp else {
+            fputs("[FAIL] self-test-concurrency(P1-R05): replay dedup/TTL separation failed: queued=\(p5Queued.map { $0.eventId }) genericStamp=\(String(describing: p5GenericStamp))\n", stderr)
+            return 1
+        }
+
+        // --- Test 5: P1-R07 post-truncation trim prevents trailing whitespace escaping reserved "tern" namespace ---
+        let padded33 = "tern" + String(repeating: " ", count: 28) + "x"
+        let paddedMixed33 = "  TeRn" + String(repeating: "\t", count: 28) + "z"
+        guard normalizeAgentName(padded33) == "tern",
+              normalizeAgentName(paddedMixed33) == "tern",
+              normalizeEventName("stop" + String(repeating: " ", count: 36) + "x") == "stop" else {
+            fputs("[FAIL] self-test-concurrency(P1-R07): post-truncation trim failed: got \(normalizeAgentName(padded33)) / \(normalizeAgentName(paddedMixed33))\n", stderr)
+            return 1
+        }
+
+        // --- Test 6: P1-R09 global monotonic nextMirrorEventSeq survives >1100 interleaved events without resetting ---
+        let seqStart = allocateEventSeq()
+        for _ in 0..<1150 {
+            _ = allocateEventSeq()
+        }
+        let seqEnd = allocateEventSeq()
+        guard seqStart >= 1 && seqEnd == seqStart + 1151 else {
+            fputs("[FAIL] self-test-concurrency(P1-R09): global event_seq did not stay monotonic across 1150 events: start=\(seqStart) end=\(seqEnd)\n", stderr)
+            return 1
+        }
+
         closeAllControlSessions()
         controlQueue.sync {}
         let zeroDeadline = monotonicNow() + 1.0
@@ -4999,7 +5182,7 @@ final class VoiceNotifyDaemon {
             return 1
         }
 
-        print("[PASS] concurrency self-test (P1-R01 A->B->C liveControlFDs=1, P1-R02 10 heartbeats in \(String(format: "%.1f", hbElapsedMs))ms coalesced to \(totalExecs) refreshes, P1-R03 monotonic route_seq rejected stale allowed=true)")
+        print("[PASS] concurrency self-test (P1-R01 A->B->C liveControlFDs=1, P1-R02 10 heartbeats in \(String(format: "%.1f", hbElapsedMs))ms coalesced to \(totalExecs) refreshes, P1-R03 monotonic route_seq, P1-R05 15s replay dedup/TTL split, P1-R07 33-char trim, P1-R09 global event_seq \(seqStart)->\(seqEnd))")
         return 0
     }
 
@@ -5264,6 +5447,7 @@ var allowSimRoute = false
 var dryRunAll = false
 var leaseTTLSec: TimeInterval = defaultLeaseTTLSec
 var holdbackMs: Int = defaultHoldbackMs
+var dedupWindowOverrideSec: TimeInterval? = nil
 var requireHeadphones = false
 var selfTestRoute = false
 var selfTestInterrupt = false
@@ -5281,6 +5465,7 @@ while idx < args.count {
     case "--dry-run-all": dryRunAll = true
     case "--lease-ttl-sec": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { leaseTTLSec = v; idx += 1 }
     case "--holdback-ms": if idx + 1 < args.count, let v = Int(args[idx + 1]), v >= 0 { holdbackMs = v; idx += 1 }
+    case "--dedup-window-sec": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { dedupWindowOverrideSec = v; idx += 1 }
     case "--require-headphones": requireHeadphones = true
     case "--self-test-route": selfTestRoute = true
     case "--self-test-interrupt": selfTestInterrupt = true
@@ -5351,6 +5536,7 @@ let daemon = VoiceNotifyDaemon(
     dryRunAll: dryRunAll,
     leaseTTLSec: leaseTTLSec,
     holdbackMs: holdbackMs,
+    dedupWindowOverrideSec: dedupWindowOverrideSec,
     requireHeadphones: requireHeadphones
 )
 do {

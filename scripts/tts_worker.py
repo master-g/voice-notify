@@ -1163,8 +1163,8 @@ class TTSWorker:
         raw_event = req.get("event", "notification")
         if not isinstance(raw_agent, str) or not isinstance(raw_event, str):
             return None, "invalid_agent_or_event"
-        agent = raw_agent.strip().lower()[:32] or "agy"
-        event = raw_event.strip().lower()[:40] or "notification"
+        agent = raw_agent.strip().lower()[:32].strip() or "agy"
+        event = raw_event.strip().lower()[:40].strip() or "notification"
 
         raw_voice = req.get("voice")
         if raw_voice is not None and raw_voice != "":

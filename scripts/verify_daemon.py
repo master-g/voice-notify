@@ -3864,12 +3864,187 @@ def check_dual_source_fusion_and_holdback() -> None:
                     "P1-R06b: Candidate played despite Tern becoming frontmost on focused_pane before replay!"
                 )
 
-            print("[PASS] P1-06 / P1-R05 / P1-R06 / P1-R09: multi-candidate Layer-3 replay (Bash+Edit >3s TTL), arrival mute check, live foreground replay re-arbitration & monotonic event_seq")
+                # 9) P1-R09 (R3): Global monotonic nextMirrorEventSeq MUST NEVER reset even after >1024 unrelated events!
+                ctrl.send_json({
+                    "op": "lease_update",
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "clear",
+                })
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 5})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p109-blk", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p109-active-ev",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "error",
+                    "session": "p109-active",
+                    "tern_pane": "755",
+                    "sim_route": "airpods_ok",
+                })
+                m_r09_enq = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p109-active-ev" and m.get("verdict") == "enqueued", timeout=2.0, desc="P1-R09 active enqueued", collected=mirrors_p106)
+                seq1 = m_r09_enq["event_seq"]
+                assert isinstance(seq1, int) and seq1 >= 1, m_r09_enq
+
+                # Fill remaining 4 queue slots with prio-3 permission_prompts, then flood 1105 external prio-1 stops (overflow_dropped)
+                for p3_i in range(4):
+                    assert send_uds(sock, {"agent": "claude", "event": "permission_prompt", "dedup_tool": f"T{p3_i}", "session": f"p109-p3-{p3_i}", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                for ext_i in range(1105):
+                    r_fl = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"p109-ext-{ext_i}", "sim_route": "airpods_ok"})
+                    assert r_fl["status"] == "overflow_dropped", (ext_i, r_fl)
+
+                gate_go.set()
+                m_r09_play = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p109-active-ev" and m.get("verdict") == "dry_run_play", timeout=3.0, desc="P1-R09 active played after >1100 external events", collected=mirrors_p106)
+                seq2 = m_r09_play["event_seq"]
+                assert isinstance(seq2, int) and seq2 > seq1, f"P1-R09: event_seq regressed/reset after 1105 external events: seq1={seq1}, seq2={seq2}"
+
+            print("[PASS] P1-06 / P1-R05 / P1-R06 / P1-R09: multi-candidate Layer-3 replay (Bash+Edit >3s TTL), arrival mute check, live foreground replay re-arbitration & global monotonic event_seq (>1100 events)")
         finally:
             gate_go.set()
             gate_stop.set()
-            t_srv.close()
+            try:
+                t_srv.close()
+            except Exception:
+                pass
             t_thr.join(timeout=2.0)
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # P1-R05 (R3): Replay dedup timing MUST be separated from 60s TTL:
+    # Two candidates sharing the generic permission key (Bash + tool-less permission_prompt) held > dedupWindow (1.25s > 1.0s)
+    # and replayed in the same batch MUST still dedup the second candidate against the first at replay time (ZERO double-speak)!
+    with tempfile.TemporaryDirectory(prefix="vn-p1r05-replay-dedup-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_pp = cache_dir / "claude_pp.wav"
+        wav_pp.write_bytes(b"RIFF")
+        (cache_dir / "manifest.json").write_text(json.dumps({
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "pp", "wav": str(wav_pp), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "st", "wav": str(wav_pp), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        tts_sock = base / "tts.sock"
+        log_path = base / "logs" / "daemon.jsonl"
+        r05_enter = threading.Event()
+        r05_go = threading.Event()
+        r05_stop = threading.Event()
+        r05_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        r05_srv.bind(str(tts_sock))
+        os.chmod(tts_sock, 0o600)
+        r05_srv.listen(8)
+        r05_srv.settimeout(0.2)
+
+        def _r05_tts_loop() -> None:
+            while not r05_stop.is_set():
+                try:
+                    c, _ = r05_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    c.settimeout(2.0)
+                    raw = b""
+                    while b"\n" not in raw:
+                        ch = c.recv(4096)
+                        if not ch:
+                            break
+                        raw += ch
+                    req = json.loads(raw.decode("utf-8")) if raw else {}
+                    if req.get("text") == "r05-hold-worker":
+                        r05_enter.set()
+                        r05_go.wait(timeout=5.0)
+                        c.sendall((json.dumps({"status": "ok", "wav": str(wav_pp), "f0_med_hz": 350.0, "voice": "mock", "cache_hit": True, "synth_ms": 1.0}) + "\n").encode("utf-8"))
+                    else:
+                        c.sendall((json.dumps({"status": "error", "error": "no_model"}) + "\n").encode("utf-8"))
+
+        r05_thread = threading.Thread(target=_r05_tts_loop, daemon=True)
+        r05_thread.start()
+        proc = subprocess.Popen(
+            [
+                str(DAEMON_BIN),
+                "--base-dir", str(base),
+                "--tts-sock", str(tts_sock),
+                "--allow-sim-route",
+                "--dry-run-all",
+                "--holdback-ms", "40",
+                "--dedup-window-sec", "1.0",
+                "--lease-ttl-sec", "30.0",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            mirrors_r05: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "r05-dedup-1",
+                    "epoch": 1,
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                })
+                assert ctrl.recv_op("lease_ack")["status"] == "ok"
+
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "r05-blk", "text": "r05-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert r05_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "r05-nat-pp",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "permission_prompt",
+                    "session": "r05-n",
+                    "tern_pane": "760",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "r05-nat-pp" and m.get("verdict") == "enqueued", timeout=2.0, desc="P1-R05 native enqueued", collected=mirrors_r05)
+
+                # Same session: Bash permission_prompt + tool-less follow-up permission_prompt (shares genericKey)
+                r_c1 = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "dedup_tool": "Bash", "session": "r05-shared-sess", "tern_pane": "760", "sim_route": "airpods_ok"})
+                r_c2 = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "session": "r05-shared-sess", "tern_pane": "760", "sim_route": "airpods_ok"})
+                assert r_c1["status"] == "suppressed_dual_source" and r_c2["status"] == "suppressed_dual_source", (r_c1, r_c2)
+
+                # Wait > dedup-window-sec (1.25s > 1.0s) before releasing worker so arrival timestamps are > dedup window old!
+                time.sleep(1.25)
+                r05_go.set()
+
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "r05-nat-pp" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="P1-R05 native no_safe_clip", collected=mirrors_r05)
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_c1["event_id"] and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-R05 candidate 1 replayed", collected=mirrors_r05)
+                m_c2_dedup = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_c2["event_id"] and m.get("verdict") == "dedup_dropped", timeout=2.0, desc="P1-R05 candidate 2 dedup_dropped on replay", collected=mirrors_r05)
+                assert m_c2_dedup["verdict"] == "dedup_dropped", m_c2_dedup
+                time.sleep(0.1)
+                rows_r05 = read_logs(log_path)
+                assert not any(r.get("event_id") == r_c2["event_id"] and r.get("action") == "dry_run_play" for r in rows_r05), (
+                    "P1-R05: second generic-key candidate bypassed replay dedup window!"
+                )
+            print("[PASS] P1-R05 (R3): replay dedup timing separated from 60s TTL (generic permission follow-up deduped after >window wait)")
+        finally:
+            r05_go.set()
+            r05_stop.set()
+            try:
+                r05_srv.close()
+            except Exception:
+                pass
+            r05_thread.join(timeout=2.0)
             proc.terminate()
             proc.wait(timeout=3)
 
@@ -4265,16 +4440,20 @@ def check_neutral_fallback_and_readiness() -> None:
                 time.sleep(0.05)
             assert os.path.exists(sock)
 
-            # P1-R07: No active lease -> padded/mixed-case " tern " MUST be blocked with no_safe_clip and ZERO TTS calls!
-            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  "):
+            # P1-R07: No active lease -> padded/mixed-case/33-char truncated "tern" + 28 spaces + "x" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
+            trunc_escape = "tern" + (" " * 28) + "x"
+            assert len(trunc_escape) == 33
+            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  ", trunc_escape):
                 r_pad = send_uds(sock, {"agent": raw_ag, "event": "stop", "session": f"r07-nl-{repr(raw_ag)}", "sim_route": "airpods_ok"})
                 assert r_pad["status"] == "enqueued", r_pad
-                wait_for_log(
+                rows_r07 = wait_for_log(
                     log_path,
                     lambda rs, eid=r_pad["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
                     desc=f"P1-R07 unleased {raw_ag!r} blocked",
                 )
-            assert len(mock_tts.requests) == 0, f"P1-R07: padded 'tern' bypassed namespace gate and called TTS: {mock_tts.requests}"
+                r07_row = next(x for x in rows_r07 if x.get("event_id") == r_pad["event_id"] and x.get("action") == "no_safe_clip")
+                assert r07_row.get("agent") == "tern", f"P1-R07 expected normalized agent=='tern', got {r07_row}"
+            assert len(mock_tts.requests) == 0, f"P1-R07: padded/truncated 'tern' bypassed namespace gate and called TTS: {mock_tts.requests}"
 
             mirrors_r08: list[dict] = []
             with ControlClient(sock) as ctrl:
@@ -4289,15 +4468,18 @@ def check_neutral_fallback_and_readiness() -> None:
                 })
                 assert ctrl.recv_op("lease_ack")["status"] == "ok"
 
-                # P1-R07 with active lease but NO tern_pane -> external padded " tern " still blocked (even with text!)
-                r_pad_ext = send_uds(sock, {"agent": " tern ", "event": "stop", "text": "spoof", "session": "r07-ext-txt", "sim_route": "airpods_ok"})
-                assert r_pad_ext["status"] == "enqueued", r_pad_ext
-                wait_for_log(
-                    log_path,
-                    lambda rs, eid=r_pad_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
-                    desc="P1-R07 external padded tern with text blocked",
-                )
-                assert len(mock_tts.requests) == 0, f"P1-R07: external padded 'tern' with text called TTS: {mock_tts.requests}"
+                # P1-R07 with active lease but NO tern_pane -> external padded & 33-char truncated "tern" still blocked (even with text!)
+                for raw_ext_ag, sid in ((" tern ", "r07-ext-txt"), (trunc_escape, "r07-ext-trunc-txt")):
+                    r_pad_ext = send_uds(sock, {"agent": raw_ext_ag, "event": "stop", "text": "spoof", "session": sid, "sim_route": "airpods_ok"})
+                    assert r_pad_ext["status"] == "enqueued", r_pad_ext
+                    rows_r07e = wait_for_log(
+                        log_path,
+                        lambda rs, eid=r_pad_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
+                        desc=f"P1-R07 external {raw_ext_ag!r} with text blocked",
+                    )
+                    r07e_row = next(x for x in rows_r07e if x.get("event_id") == r_pad_ext["event_id"] and x.get("action") == "no_safe_clip")
+                    assert r07e_row.get("agent") == "tern", r07e_row
+                assert len(mock_tts.requests) == 0, f"P1-R07: external padded/truncated 'tern' with text called TTS: {mock_tts.requests}"
 
                 # P1-R08 (1): Missing tern:command_failed, tern:error present -> MUST use static tern:error with ZERO TTS calls!
                 ctrl.send_json({
