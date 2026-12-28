@@ -831,7 +831,7 @@ private func isIdentifierTrimScalar(_ scalar: Unicode.Scalar) -> Bool {
     if v <= 0x20 || v == 0x7F || v == 0x85 {
         return true
     }
-    return scalar.properties.isWhitespace || CharacterSet.whitespacesAndNewlines.contains(scalar)
+    return scalar.properties.isWhitespace
 }
 
 private func normalizeIdentifierScalar(_ raw: String?, maxScalars: Int, fallback: String) -> String {
@@ -1574,6 +1574,7 @@ final class VoiceNotifyDaemon {
     private var liveControlFDs: Int = 0
     private var activeLeases: [String: LeaseState] = [:]
     private var activeSessionsByClient: [String: LeaseSession] = [:]
+    private var nextGlobalPaneGenID: Int = 1
     private var paneGenerations: [String: Int] = [:]
     private var hookBackedInstances: [HookInstanceKey: TimeInterval] = [:]
     private var crossSourceRecent: [CrossSourceKey: CrossSourceEntry] = [:]
@@ -2885,11 +2886,24 @@ final class VoiceNotifyDaemon {
         }
     }
 
-    private func prunePaneGenerationsLocked() {
+    private func currentPaneGenerationLocked(for pane: String) -> Int {
+        if let g = paneGenerations[pane] {
+            return g
+        }
+        let g = nextGlobalPaneGenID
+        nextGlobalPaneGenID += 1
+        paneGenerations[pane] = g
+        prunePaneGenerationsLocked(protecting: pane)
+        return g
+    }
+
+    private func prunePaneGenerationsLocked(protecting: String? = nil) {
         guard paneGenerations.count > maxTrackedPanes else { return }
         var activePanes = Set<String>()
+        if let p = protecting { activePanes.insert(p) }
         for k in hookBackedInstances.keys { activePanes.insert(k.ternPane) }
         for hb in pendingHoldbacks.values { activePanes.insert(hb.ternPane) }
+        for k in crossSourceRecent.keys { activePanes.insert(k.ternPane) }
         for (p, _) in paneGenerations where !activePanes.contains(p) {
             paneGenerations.removeValue(forKey: p)
             if paneGenerations.count <= maxTrackedPanes { break }
@@ -3014,8 +3028,10 @@ final class VoiceNotifyDaemon {
         if let p = pane, validPaneLifecycleKinds.contains(kind) {
             cond.lock()
             if activeLeases[session.client]?.sessionId == session.id {
-                // P0-02: Daemon is the sole authority for pane execution_generation (unconditional +1).
-                let nextGen = (paneGenerations[p] ?? 0) + 1
+                // P0-02 + P2-04: Daemon allocates a globally monotonic pane execution_generation so even after
+                // >maxTrackedPanes eviction, a pane can never fall back to 0 or collide with a prior generation.
+                let nextGen = nextGlobalPaneGenID
+                nextGlobalPaneGenID += 1
                 paneGenerations[p] = nextGen
                 newGen = nextGen
 
@@ -3032,7 +3048,7 @@ final class VoiceNotifyDaemon {
                 for hb in removedHBs {
                     cancelledHoldbacks.append((hb, nextEventSeqLocked()))
                 }
-                prunePaneGenerationsLocked()
+                prunePaneGenerationsLocked(protecting: p)
             }
             cond.unlock()
         }
@@ -3121,7 +3137,7 @@ final class VoiceNotifyDaemon {
     ) -> EnqueueCommitOutcome {
         let itemEnqueuedAt = enqueuedAt ?? now
         let prio = eventPriority(event)
-        let nativeGen: Int? = (source == "tern_native") ? (crossSourceKey?.generation ?? ternPane.map { paneGenerations[$0] ?? 0 }) : nil
+        let nativeGen: Int? = (source == "tern_native") ? (crossSourceKey?.generation ?? ternPane.map { currentPaneGenerationLocked(for: $0) }) : nil
         let (dedupKey, genericKey, lookupKey) = computeLayer3DedupKeys(
             source: source,
             eventId: eventId,
@@ -3360,7 +3376,7 @@ final class VoiceNotifyDaemon {
             return
         }
 
-        let curGen = paneGenerations[hb.ternPane] ?? 0
+        let curGen = currentPaneGenerationLocked(for: hb.ternPane)
         if curGen != hb.generation {
             suppressed = ("suppressed_dual_source", "instance_switched", nextEventSeqLocked())
         } else {
@@ -3591,8 +3607,8 @@ final class VoiceNotifyDaemon {
         }
 
         if isTernNative, let pane = ternPane, let activeLease = lease {
-            // P0-02: Always use daemon's authoritative paneGenerations[pane] ?? 0 (never trust client-local generation).
-            let effGen = paneGenerations[pane] ?? 0
+            // P0-02 + P2-04: Always use daemon's authoritative monotonic pane generation.
+            let effGen = currentPaneGenerationLocked(for: pane)
 
             // 1. Hook-Backed Pane check (error is exempt and still goes through 400 ms Holdback)
             if semClass != "error" {
@@ -3682,7 +3698,7 @@ final class VoiceNotifyDaemon {
             }
 
             if isTernGovernedHook, let pane = ternPane {
-                let curGen = paneGenerations[pane] ?? 0
+                let curGen = currentPaneGenerationLocked(for: pane)
                 let hk = HookInstanceKey(ternPane: pane, generation: curGen, agent: agent, semanticClass: semClass)
                 pruneHookBackedLocked(now: now)
                 hookBackedInstances[hk] = now
@@ -5229,16 +5245,33 @@ final class VoiceNotifyDaemon {
             return 1
         }
 
-        // --- Test 5: P1-R07 + P1-01 post-truncation scalar trim & ASCII control/whitespace parity ---
+        // --- Test 5: P1-R07 + P1-01 post-truncation scalar trim & Unicode/ASCII control parity (incl. U+200B) ---
         let padded33 = "tern" + String(repeating: " ", count: 28) + "x"
         let paddedMixed33 = "  TeRn" + String(repeating: "\t", count: 28) + "z"
-        let ctrlSpaced = ["tern\u{001C}", "tern\u{001D}", "tern\u{001E}", "tern\u{001F}", "\u{001C}TeRn\u{001F}"]
+        let ctrlSpaced = ["tern\u{001C}", "tern\u{001D}", "tern\u{001E}", "tern\u{001F}", "\u{001C}TeRn\u{001F}", "tern\u{0085}", "tern\u{3000}"]
         guard normalizeAgentName(padded33) == "tern",
               normalizeAgentName(paddedMixed33) == "tern",
               ctrlSpaced.allSatisfy({ normalizeAgentName($0) == "tern" }),
+              normalizeAgentName("tern\u{200B}") == "tern\u{200B}",
               hasDisallowedControlScalar("te\u{001C}rn"),
               normalizeEventName("stop" + String(repeating: " ", count: 36) + "x") == "stop" else {
             fputs("[FAIL] self-test-concurrency(P1-R07/P1-01): identifier normalization failed\n", stderr)
+            return 1
+        }
+
+        // --- Test 7: P2-04 paneGenerations capacity eviction NEVER resets a pane back to old generation ---
+        cond.lock()
+        paneGenerations.removeAll()
+        let pEvictGen1 = currentPaneGenerationLocked(for: "evict-pane")
+        for idx in 0..<(maxTrackedPanes + 32) {
+            _ = currentPaneGenerationLocked(for: "fill-pane-\(idx)")
+        }
+        paneGenerations.removeValue(forKey: "evict-pane")
+        let pEvictGen2 = currentPaneGenerationLocked(for: "evict-pane")
+        paneGenerations.removeAll()
+        cond.unlock()
+        guard pEvictGen1 > 0 && pEvictGen2 > pEvictGen1 else {
+            fputs("[FAIL] self-test-concurrency(P2-04): evicted pane generation recycled or fell back to 0: g1=\(pEvictGen1) g2=\(pEvictGen2)\n", stderr)
             return 1
         }
 

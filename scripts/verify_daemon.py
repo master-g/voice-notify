@@ -4458,10 +4458,18 @@ def check_neutral_fallback_and_readiness() -> None:
                 time.sleep(0.05)
             assert os.path.exists(sock)
 
-            # P1-R07 + P1-01: No active lease -> padded/mixed-case/33-char truncated & U+001C..U+001F control-whitespace "tern" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
+            # P1-R07 + P1-01: No active lease -> padded/mixed-case/33-char truncated & U+001C..U+001F/U+0085/U+3000 "tern" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
+            # Also assert Python _normalize_identifier matches Swift on U+200B (neither strips ZWSP) and U+001C..U+001F (both strip).
+            from tts_worker import TTSWorker
+            dummy_w = object.__new__(TTSWorker)
+            assert dummy_w._normalize_identifier("tern\u200b", 32, "agy") == "tern\u200b"
+            assert dummy_w._normalize_identifier("tern\u001c", 32, "agy") == "tern"
+            assert dummy_w._normalize_identifier("tern\u0085", 32, "agy") == "tern"
+            assert dummy_w._normalize_identifier("tern\u3000", 32, "agy") == "tern"
+            assert dummy_w._normalize_identifier("te\u001crn", 32, "agy") is None
             trunc_escape = "tern" + (" " * 28) + "x"
             assert len(trunc_escape) == 33
-            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  ", trunc_escape, "tern\u001c", "tern\u001d", "tern\u001e", "tern\u001f"):
+            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  ", trunc_escape, "tern\u001c", "tern\u001d", "tern\u001e", "tern\u001f", "tern\u0085", "tern\u3000"):
                 r_pad = send_uds(sock, {"agent": raw_ag, "event": "stop", "session": f"r07-nl-{repr(raw_ag)}", "sim_route": "airpods_ok"})
                 assert r_pad["status"] == "enqueued", r_pad
                 rows_r07 = wait_for_log(
