@@ -1642,11 +1642,21 @@ def check_control_channel_and_bridge() -> None:
                 r_unauth = send_uds(sock, unauth_frame)
                 assert r_unauth["status"] == "protocol_error", f"Expected protocol_error for {unauth_frame}, got {r_unauth}"
 
-            # Production mode rejects sim_frontmost (including null) on short connections
-            r_sf1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "sf-1", "sim_frontmost": "so.stencil.tern"})
-            r_sf2 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "sf-2", "sim_frontmost": None})
-            assert r_sf1["status"] == "sim_route_disabled", r_sf1
-            assert r_sf2["status"] == "sim_route_disabled", r_sf2
+            # Production mode rejects ANY sim_* prefix key (including ping, empty string, null, unknown sim_foo)
+            for bad_short in (
+                {"event": "ping", "sim_route": "airpods_ok"},
+                {"event": "ping", "sim_route": ""},
+                {"event": "ping", "sim_frontmost": None},
+                {"event": "ping", "sim_foo": "bar"},
+                {"agent": "claude", "event": "stop", "session": "sf-1", "sim_frontmost": "so.stencil.tern"},
+                {"agent": "claude", "event": "stop", "session": "sf-2", "sim_frontmost": None},
+                {"agent": "claude", "event": "stop", "session": "sf-3", "sim_route": ""},
+                {"agent": "claude", "event": "stop", "session": "sf-4", "sim_route": None},
+                {"agent": "claude", "event": "stop", "session": "sf-5", "sim_route_post": ""},
+                {"agent": "claude", "event": "stop", "session": "sf-6", "sim_foo": 123},
+            ):
+                r_sf = send_uds(sock, bad_short)
+                assert r_sf["status"] == "sim_route_disabled", f"Prod failed to reject {bad_short}: {r_sf}"
 
             # --dry-run-all forces dry_run_play (or blocked_preplay if host mic busy), NEVER real played
             r_dry = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-all-check", "dry_run": False})
@@ -1746,7 +1756,22 @@ def check_control_channel_and_bridge() -> None:
                 assert ack["status"] == "ok" and ack["conn_id"] == "conn-coal" and ack["epoch"] == 7, ack
                 assert ack["tern_pools_ready"] is True, ack
                 rs = c1.recv_op("route_state")
-                assert "route" in rs and rs["tern_pools_ready"] is True, rs
+                assert "route" in rs and rs["tern_pools_ready"] is True and "req_id" not in rs, rs
+
+                # P1-14: ping_route echoes optional req_id verbatim
+                c1.send_json({"op": "ping_route", "req_id": "req-echo-42"})
+                rs_req = c1.recv_op("route_state")
+                assert rs_req.get("req_id") == "req-echo-42" and "route" in rs_req, rs_req
+
+                # P0-03: test mode rejects unknown sim_* fields with bad_sim_field on ping, short-conn, lease_open & control frames
+                assert send_uds(sock, {"event": "ping", "sim_unknown_key": 1})["status"] == "bad_sim_field"
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "bad-sim-1", "sim_foo": "x"})["status"] == "bad_sim_field"
+                with ControlClient(sock) as c_bad_sim:
+                    c_bad_sim.send_json({"op": "lease_open", "protocol": 1, "client": "bad-sim", "conn_id": "bs1", "epoch": 1, "sim_foo": True})
+                    assert c_bad_sim.recv_json() == {"status": "bad_sim_field"}
+                c1.send_json({"op": "emit", "event_id": "bad-sim-emit", "source": "tern_test", "agent": "tern", "event": "stop", "sim_foo": ""})
+                err_sim = c1.recv_op("error")
+                assert err_sim["status"] == "bad_sim_field" and err_sim.get("event_id") == "bad-sim-emit", err_sim
                 wait_for_log(
                     log_path,
                     lambda rows: any(
@@ -1786,13 +1811,38 @@ def check_control_channel_and_bridge() -> None:
                     desc="1-byte split UTF-8 emit played",
                 )
 
-                # While lease is active, run 2 rounds of 32 concurrent short connections -> zero connSem slot leak!
+                # P2-06: Truly saturate all 32 concurrent short-connection slots simultaneously (verify 33rd gets busy),
+                # then release and repeat a second round to prove zero connSem slot leak or over-signal!
                 for round_i in range(2):
-                    def _short_ping(i: int) -> dict:
-                        return send_uds(sock, {"event": "ping"}, timeout=2.0)
+                    barrier = threading.Barrier(33)
+                    release_ev = threading.Event()
+
+                    def _hold_short_slot(i: int) -> dict:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s_cli:
+                            s_cli.settimeout(2.0)
+                            s_cli.connect(sock)
+                            # Send partial line (no newline) so daemon holds connSem slot until released.
+                            s_cli.sendall(b'{"event":"ping"')
+                            barrier.wait(timeout=3.0)
+                            assert release_ev.wait(timeout=3.0), "release_ev timed out"
+                            s_cli.sendall(b"}\n")
+                            buf = bytearray()
+                            while b"\n" not in buf:
+                                part = s_cli.recv(4096)
+                                if not part:
+                                    break
+                                buf.extend(part)
+                            return json.loads(buf.decode("utf-8"))
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
-                        results = [f.result() for f in [ex.submit(_short_ping, i) for i in range(32)]]
+                        futs = [ex.submit(_hold_short_slot, i) for i in range(32)]
+                        barrier.wait(timeout=3.0)
+                        # Brief settle so all 32 accepts have acquired connSem in the daemon.
+                        time.sleep(0.04)
+                        r_33 = send_uds(sock, {"event": "ping"}, timeout=1.0)
+                        assert r_33.get("status") == "busy", f"Round {round_i}: 33rd concurrent conn must get busy when 32 slots full, got {r_33}"
+                        release_ev.set()
+                        results = [f.result() for f in futs]
                     assert len(results) == 32 and all(r.get("status") == "ok" and r.get("lease_active") is True for r in results), (
                         f"Round {round_i} short-conn failure under active lease: {[r for r in results if r.get('status') != 'ok'][:3]}"
                     )
@@ -1849,6 +1899,97 @@ def check_control_channel_and_bridge() -> None:
                 time.sleep(0.03)
             assert send_uds(sock, {"event": "ping"})["lease_active"] is False
 
+            # P0-01 regression: client sends lease_open then immediately closes socket while short conns hammer daemon
+            # Verify daemon stays alive, zero FD mis-close/re-use corruption, and subsequent lease opens cleanly.
+            short_stop = threading.Event()
+            short_errors: list[str] = []
+
+            def _hammer_short_pings() -> None:
+                while not short_stop.is_set():
+                    try:
+                        resp = send_uds(sock, {"event": "ping"}, timeout=1.0)
+                        if resp.get("status") != "ok":
+                            short_errors.append(f"bad ping: {resp}")
+                    except Exception as exc:
+                        short_errors.append(f"exc: {exc}")
+
+            hammer_threads = [threading.Thread(target=_hammer_short_pings, daemon=True) for _ in range(4)]
+            for th in hammer_threads:
+                th.start()
+            try:
+                for idx_rc in range(24):
+                    s_ab = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s_ab.connect(sock)
+                    s_ab.sendall(
+                        (json.dumps({
+                            "op": "lease_open",
+                            "protocol": 1,
+                            "client": "tern",
+                            "conn_id": f"abort-{idx_rc}",
+                            "epoch": idx_rc + 1,
+                        }) + "\n").encode("utf-8")
+                    )
+                    # Immediately close without reading lease_ack to race first ACK write against FD teardown.
+                    s_ab.close()
+            finally:
+                short_stop.set()
+                for th in hammer_threads:
+                    th.join(timeout=2.0)
+            assert not short_errors, f"P0-01 short connections failed during immediate lease_open close storm: {short_errors[:5]}"
+            assert proc.poll() is None, "Daemon crashed during P0-01 lease_open close storm!"
+            # Wait briefly for aborted sessions to finish closing, then establish a healthy lease
+            time.sleep(0.15)
+            with ControlClient(sock) as c_after_abort:
+                c_after_abort.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "after-abort", "epoch": 99})
+                ack_aa = c_after_abort.recv_op("lease_ack")
+                assert ack_aa["status"] == "ok" and ack_aa["conn_id"] == "after-abort", ack_aa
+
+            # P1-02 regression: physical liveControlFDs hard cap applies even to same-client supersedure!
+            # 7 other clients + 1 "tern" client = 8 live physical FDs -> same-client "tern" supersedure MUST get too_many_leases.
+            p102_clients: list[ControlClient] = []
+            try:
+                for p_i in range(7):
+                    pc = ControlClient(sock)
+                    pc.send_json({"op": "lease_open", "protocol": 1, "client": f"p102-pad-{p_i}", "conn_id": f"p102-pad-{p_i}", "epoch": 1})
+                    assert pc.recv_op("lease_ack")["status"] == "ok"
+                    p102_clients.append(pc)
+                pc_tern = ControlClient(sock)
+                pc_tern.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "p102-tern-1", "epoch": 1})
+                assert pc_tern.recv_op("lease_ack")["status"] == "ok"
+                p102_clients.append(pc_tern)
+
+                with ControlClient(sock) as pc_sup_over:
+                    pc_sup_over.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "p102-tern-2", "epoch": 2})
+                    r_sup_over = pc_sup_over.recv_json()
+                    assert r_sup_over and r_sup_over.get("status") == "too_many_leases", (
+                        f"Same-client supersedure exceeded 8 physical liveControlFDs cap: {r_sup_over}"
+                    )
+                # Closing one pad client frees 1 physical FD -> same-client supersedure now succeeds cleanly
+                p102_clients.pop(0).close()
+                time.sleep(0.08)
+                with ControlClient(sock) as pc_sup_ok:
+                    pc_sup_ok.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "p102-tern-3", "epoch": 3})
+                    assert pc_sup_ok.recv_op("lease_ack")["conn_id"] == "p102-tern-3"
+            finally:
+                for pc in p102_clients:
+                    pc.close()
+            time.sleep(0.2)
+            # Also stress rapid same-client supersedure storm and confirm clean recovery
+            burst_clients: list[ControlClient] = []
+            try:
+                for b_i in range(12):
+                    bc = ControlClient(sock)
+                    bc.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+                    bc.send_json({"op": "lease_open", "protocol": 1, "client": "burst-same", "conn_id": f"bs-{b_i}", "epoch": b_i + 1})
+                    burst_clients.append(bc)
+            finally:
+                for bc in burst_clients:
+                    bc.close()
+            time.sleep(0.25)
+            with ControlClient(sock) as c_after_burst:
+                c_after_burst.send_json({"op": "lease_open", "protocol": 1, "client": "burst-same", "conn_id": "bs-recover", "epoch": 999})
+                assert c_after_burst.recv_op("lease_ack")["conn_id"] == "bs-recover"
+
             # T1.3: Overlapping lease_open atomic supersedure + stale EOF/update/TTL callback isolation
             c_old = ControlClient(sock)
             c_new = ControlClient(sock)
@@ -1879,9 +2020,19 @@ def check_control_channel_and_bridge() -> None:
 
                 # Verify even a backpressured/unread old client never blocks a new generation's lease_ack
                 c_new.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                pad_text = "P" * 2048
+                pad_cmd = "P" * 2048
                 for i in range(60):
-                    send_uds(sock, {"agent": "claude", "event": "stop", "session": f"bp-sup-{i}", "text": pad_text, "sim_route": "airpods_ok"})
+                    c_new.send_json({
+                        "op": "emit",
+                        "event_id": f"bp-sup-{i}",
+                        "source": "tern_command",
+                        "agent": "tern",
+                        "event": "command_finished",
+                        "session": f"bp-sup-{i}",
+                        "tern_pane": "101",
+                        "command_name": pad_cmd,
+                        "sim_route": "airpods_ok",
+                    })
                 with ControlClient(sock) as c_gen_c:
                     t0_c = time.perf_counter()
                     c_gen_c.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "gen-C", "epoch": 3})
@@ -2017,23 +2168,43 @@ def check_control_channel_and_bridge() -> None:
                 input=b"{}",
             )
 
-            # T1.4: Slow-subscriber mirror queue overflow + partial-write recovery + 10 concurrent Hooks < 80 ms confirmed by event_id
+            # T1.4: Slow-subscriber mirror queue overflow + verified EAGAIN/partial-write recovery + 10 concurrent Hooks < 80 ms ALL enqueued (zero overflow_dropped)
             with ControlClient(sock) as c_slow:
-                c_slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                c_slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
                 c_slow.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "slow-sub", "epoch": 1})
                 assert c_slow.recv_op("lease_ack")["status"] == "ok"
 
-                # Stop reading on c_slow and flood > 120 events (~2.5 KB each) to saturate kernel buffer & mirror queue
+                # Stop reading on c_slow and flood 160 Tern-governed events (~2.5 KB command_name each)
+                # to guarantee UDS kernel buffer saturation (EAGAIN) & bounded mirror queue overflow (> 64 frames).
                 flood_pad = "あ" * 800  # 2400 UTF-8 bytes per mirror_event
-                total_flood = 120
+                total_flood = 160
                 for i in range(total_flood):
-                    r = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"flood-{i}", "text": flood_pad, "sim_route": "airpods_ok"})
-                    assert r["status"] in ("enqueued", "overflow_dropped") and r.get("event_id"), r
+                    c_slow.send_json({
+                        "op": "emit",
+                        "event_id": f"flood-{i}",
+                        "source": "tern_command",
+                        "agent": "tern",
+                        "event": "command_finished",
+                        "session": f"flood-{i}",
+                        "tern_pane": "102",
+                        "command_name": flood_pad,
+                        "sim_route": "airpods_ok",
+                    })
+                # Let the daemon finish processing flood events into workerLoop (c_slow remains unread, so its
+                # kernel socket buffer and mirror queue stay completely saturated while worker queue drains!).
+                wait_for_log(
+                    log_path,
+                    lambda rows: any(r.get("event_id") == f"flood-{total_flood - 1}" for r in rows),
+                    timeout=4.0,
+                    desc="slow-sub flood events processed",
+                )
+                time.sleep(0.08)
 
                 # Enqueue a control frame while mirror output is saturated -> must NOT be dropped by mirror overflow
-                c_slow.send_json({"op": "ping_route"})
+                c_slow.send_json({"op": "ping_route", "req_id": "slow-sub-req"})
 
-                # While mirror output is saturated, run 10 concurrent real Hooks within dedicated 80 ms budget
+                # While mirror output is saturated, run 10 concurrent real Hooks within dedicated 80 ms budget.
+                # P2-06: All 10 Hooks MUST actually enqueue and play (never silently excused via overflow_dropped).
                 def _run_saturated_hook(idx: int) -> tuple[int, float]:
                     t0_h = time.perf_counter()
                     out = subprocess.check_output(
@@ -2060,17 +2231,21 @@ def check_control_channel_and_bridge() -> None:
                         r.get("session")
                         for r in rows
                         if str(r.get("session", "")).startswith("sat-hook-")
-                        and r.get("action") in ("enqueued", "overflow_dropped")
+                        and r.get("action") == "enqueued"
                         and r.get("event_id")
                     }) == 10,
                     timeout=3.0,
-                    desc="all 10 saturated-mirror hooks accepted with event_id",
+                    desc="all 10 saturated-mirror hooks actually enqueued (no overflow_dropped)",
                 )
+                assert not any(
+                    str(r.get("session", "")).startswith("sat-hook-") and r.get("action") == "overflow_dropped"
+                    for r in sat_rows
+                ), "10 concurrent Hooks must not hit overflow_dropped!"
                 sat_event_ids = {
                     r["event_id"]
                     for r in sat_rows
                     if str(r.get("session", "")).startswith("sat-hook-")
-                    and r.get("action") in ("enqueued", "overflow_dropped")
+                    and r.get("action") == "enqueued"
                     and r.get("event_id")
                 }
                 assert len(sat_event_ids) == 10, f"Expected 10 distinct event_ids, got {len(sat_event_ids)}"
@@ -2091,7 +2266,7 @@ def check_control_channel_and_bridge() -> None:
                     assert raw_line is not None, "Slow subscriber disconnected unexpectedly during drain"
                     msg = json.loads(raw_line.decode("utf-8"))
                     op = msg.get("op")
-                    if op == "route_state":
+                    if op == "route_state" and msg.get("req_id") == "slow-sub-req":
                         saw_route_state = True
                     elif op == "heartbeat_ack":
                         saw_hb_ack = True
@@ -2100,9 +2275,20 @@ def check_control_channel_and_bridge() -> None:
                 assert saw_route_state, "Control frame route_state was dropped during mirror overflow!"
                 assert saw_hb_ack, "Did not receive heartbeat_ack after draining slow subscriber!"
                 assert 10 < mirror_count < total_flood * 2, f"Expected bounded mirror queue (10 < n < {total_flood * 2}), got {mirror_count}"
-            print(f"[PASS] T1.4: slow-sub overflow/partial-write recovery (mirrors={mirror_count}), 10 saturated Hooks max={max_sat_ms:.1f}ms (<80ms)")
 
-            # T1.5c: Real --bridge full-duplex + clean exit on lease_superseded
+            # P2-06: Verify daemon actually observed EAGAIN write backpressure and bounded mirror drops on slow-sub!
+            slow_close_rows = wait_for_log(
+                log_path,
+                lambda rows: any(r.get("event") == "control_session_closed" and r.get("conn_id") == "slow-sub" for r in rows),
+                timeout=2.0,
+                desc="slow-sub control_session_closed metrics",
+            )
+            slow_metrics = next(r for r in slow_close_rows if r.get("event") == "control_session_closed" and r.get("conn_id") == "slow-sub")
+            assert slow_metrics.get("write_would_block_count", 0) > 0, f"Slow-sub test did not trigger EAGAIN backpressure: {slow_metrics}"
+            assert slow_metrics.get("dropped_mirror_frames", 0) > 0, f"Slow-sub test did not trigger bounded mirror drops: {slow_metrics}"
+            print(f"[PASS] T1.4: slow-sub EAGAIN={slow_metrics['write_would_block_count']} partial={slow_metrics['partial_write_count']} drops={slow_metrics['dropped_mirror_frames']} mirrors={mirror_count}, 10 Hooks all enqueued max={max_sat_ms:.1f}ms (<80ms)")
+
+            # T1.5c: Real --bridge full-duplex + no-text mirror + clean exit on lease_superseded
             b1 = subprocess.Popen(
                 [str(HOOK_BIN), "--bridge", "--sock", sock],
                 stdin=subprocess.PIPE,
@@ -2123,11 +2309,19 @@ def check_control_channel_and_bridge() -> None:
                 hb_obj = json.loads(b1.stdout.readline().decode("utf-8"))
                 assert hb_obj["op"] == "heartbeat_ack" and hb_obj["status"] == "ok", hb_obj
 
-                # Trigger a short-connection event and receive mirror_event over bridge stdout
-                ev_resp = send_uds(sock, {"agent": "claude", "event": "stop", "session": "bridge-mirror-1", "sim_route": "airpods_ok"})
+                # Trigger a Tern-governed Hook (with tern_pane + raw text) and receive mirror_event over bridge stdout WITHOUT text!
+                ev_resp = send_uds(sock, {
+                    "agent": "claude",
+                    "event": "stop",
+                    "session": "bridge-mirror-1",
+                    "tern_pane": "103",
+                    "text": "PRIVATE_SUMMARY_MUST_NOT_MIRROR",
+                    "sim_route": "airpods_ok",
+                })
                 assert ev_resp["status"] == "enqueued", ev_resp
                 mir_obj = json.loads(b1.stdout.readline().decode("utf-8"))
                 assert mir_obj["op"] == "mirror_event" and mir_obj["event_id"] == ev_resp["event_id"], mir_obj
+                assert "text" not in mir_obj, f"P1-08: mirror_event leaked raw text field: {mir_obj}"
 
                 # Supersede bridge-1 with a new ControlClient -> bridge-1 forwards lease_superseded and exits 0!
                 with ControlClient(sock) as c_sup:
@@ -2149,7 +2343,106 @@ def check_control_channel_and_bridge() -> None:
                     b1.kill()
                     b1.wait(timeout=2)
 
-            # T1.5d: Bridge stdout stalled/backpressured + stdin EOF -> MUST immediately close UDS and exit 0!
+            # T1.5d: Bridge P1-04 dual-priority stdout queue (control frames overtake queued mirrors under stdout backpressure)
+            b_prio = subprocess.Popen(
+                [str(HOOK_BIN), "--bridge", "--sock", sock],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert b_prio.stdin and b_prio.stdout
+                b_prio.stdin.write(b'{"op":"lease_open","protocol":1,"client":"tern","conn_id":"bridge-prio","epoch":1}\n')
+                b_prio.stdin.flush()
+                ack_p = json.loads(b_prio.stdout.readline().decode("utf-8"))
+                assert ack_p["op"] == "lease_ack" and ack_p["conn_id"] == "bridge-prio", ack_p
+
+                # Stop reading b_prio.stdout and flood >120 large (~2.5KB) Tern mirror events (>300KB > macOS pipe 64KB + Bridge 256KB mirror queue)
+                prio_pad = "M" * 2400
+                for i in range(120):
+                    b_prio.stdin.write((json.dumps({
+                        "op": "emit",
+                        "event_id": f"bp-prio-{i}",
+                        "source": "tern_command",
+                        "agent": "tern",
+                        "event": "command_finished",
+                        "session": f"bp-prio-{i}",
+                        "tern_pane": "104",
+                        "command_name": prio_pad,
+                        "sim_route": "airpods_ok",
+                    }) + "\n").encode("utf-8"))
+                b_prio.stdin.flush()
+                wait_for_log(
+                    log_path,
+                    lambda rows: any(r.get("event_id") == "bp-prio-119" for r in rows),
+                    timeout=4.0,
+                    desc="bridge dual-priority flood processed",
+                )
+                time.sleep(0.1)
+
+                # While stdout pipe is completely full & Bridge mirror queue is backlogged, send control frames!
+                b_prio.stdin.write(b'{"op":"ping_route","req_id":"bridge-prio-req"}\n{"op":"heartbeat","ts_ms":777}\n')
+                b_prio.stdin.flush()
+                time.sleep(0.15)
+
+                # Now drain stdout and verify:
+                # 1) Every frame parses as clean complete JSON (zero active-frame split corruption)
+                # 2) Control frames (route_state & heartbeat_ack) arrive BEFORE the trailing queued mirrors!
+                drained_ops: list[tuple[str, str | None]] = []
+                # Send a final trailing mirror AFTER control frames? No, the queued mirrors in Bridge are already behind controlFrames!
+                fd_out = b_prio.stdout.fileno()
+                fl_o = fcntl.fcntl(fd_out, fcntl.F_GETFL)
+                fcntl.fcntl(fd_out, fcntl.F_SETFL, fl_o | os.O_NONBLOCK)
+                out_buf = bytearray()
+                saw_prio_rs = False
+                saw_prio_hb = False
+                drain_end = time.monotonic() + 3.0
+                while time.monotonic() < drain_end:
+                    try:
+                        chunk_b = os.read(fd_out, 65536)
+                        if not chunk_b:
+                            break
+                        out_buf.extend(chunk_b)
+                    except BlockingIOError:
+                        if saw_prio_rs and saw_prio_hb:
+                            time.sleep(0.05)
+                            try:
+                                extra = os.read(fd_out, 65536)
+                                if extra:
+                                    out_buf.extend(extra)
+                                    continue
+                            except BlockingIOError:
+                                pass
+                            break
+                        time.sleep(0.02)
+                        continue
+                    while b"\n" in out_buf:
+                        nl = out_buf.find(b"\n")
+                        raw_l = bytes(out_buf[:nl])
+                        del out_buf[: nl + 1]
+                        parsed = json.loads(raw_l.decode("utf-8"))
+                        op_name = parsed.get("op", "")
+                        drained_ops.append((op_name, parsed.get("req_id")))
+                        if op_name == "route_state" and parsed.get("req_id") == "bridge-prio-req":
+                            saw_prio_rs = True
+                        elif op_name == "heartbeat_ack":
+                            saw_prio_hb = True
+                assert not out_buf, f"Partial trailing bytes left on bridge stdout: {len(out_buf)}"
+                assert saw_prio_rs and saw_prio_hb, f"Control frames missing from bridge stdout: {drained_ops[-10:]}"
+                rs_idx = next(idx for idx, (op_n, rid) in enumerate(drained_ops) if op_n == "route_state" and rid == "bridge-prio-req")
+                hb_idx = next(idx for idx, (op_n, _rid) in enumerate(drained_ops) if op_n == "heartbeat_ack")
+                mirrors_after_ctrl = sum(1 for op_n, _ in drained_ops[max(rs_idx, hb_idx) + 1 :] if op_n == "mirror_event")
+                assert mirrors_after_ctrl > 0, (
+                    f"P1-04: control frames did not overtake backlogged mirrors in Bridge stdout queue (rs_idx={rs_idx}, hb_idx={hb_idx}, total={len(drained_ops)})"
+                )
+                b_prio.stdin.close()
+                assert b_prio.wait(timeout=2.0) == 0
+            finally:
+                if b_prio.poll() is None:
+                    b_prio.kill()
+                    b_prio.wait(timeout=2)
+
+            # T1.5e: Bridge stdout stalled/backpressured + stdin EOF -> MUST immediately close UDS and exit 0!
             b2 = subprocess.Popen(
                 [str(HOOK_BIN), "--bridge", "--sock", sock],
                 stdin=subprocess.PIPE,
@@ -2163,10 +2456,21 @@ def check_control_channel_and_bridge() -> None:
                 ack2 = json.loads(b2.stdout.readline().decode("utf-8"))
                 assert ack2["op"] == "lease_ack" and ack2["conn_id"] == "bridge-stall", ack2
 
-                # Stop reading b2.stdout completely and flood > 500 KB of mirror events to backpressure stdout pipe!
+                # Stop reading b2.stdout completely and flood > 500 KB of Tern mirror events to backpressure stdout pipe!
                 stall_pad = "Z" * 2400
                 for i in range(120):
-                    send_uds(sock, {"agent": "claude", "event": "stop", "session": f"bstall-{i}", "text": stall_pad, "sim_route": "airpods_ok"})
+                    b2.stdin.write((json.dumps({
+                        "op": "emit",
+                        "event_id": f"bstall-{i}",
+                        "source": "tern_command",
+                        "agent": "tern",
+                        "event": "command_finished",
+                        "session": f"bstall-{i}",
+                        "tern_pane": "104",
+                        "command_name": stall_pad,
+                        "sim_route": "airpods_ok",
+                    }) + "\n").encode("utf-8"))
+                b2.stdin.flush()
                 time.sleep(0.15)
                 assert b2.poll() is None, f"Bridge exited prematurely during stdout stall: {b2.returncode}"
                 assert send_uds(sock, {"event": "ping"})["lease_active"] is True
@@ -2184,7 +2488,7 @@ def check_control_channel_and_bridge() -> None:
                         break
                     time.sleep(0.02)
                 assert send_uds(sock, {"event": "ping"})["lease_active"] is False, "Daemon lease stayed active after stalled bridge stdin EOF!"
-                print(f"[PASS] T1.5: --bridge security, legacy probe, full-duplex, supersede, stdout-stall stdin-EOF release ({eof_ms:.1f}ms)")
+                print(f"[PASS] T1.5: --bridge security, legacy probe, full-duplex, P1-04 dual-priority stdout queue, supersede, stdout-stall stdin-EOF release ({eof_ms:.1f}ms)")
             finally:
                 if b2.poll() is None:
                     b2.kill()
@@ -2485,7 +2789,10 @@ def check_speak_policy_arbitration() -> None:
             proc.terminate()
             proc.wait(timeout=3)
 
-    # T2.2b: Test mode (--allow-sim-route WITHOUT --dry-run-all): sim_frontmost alone forces effectiveDryRun = true
+    # T2.2b: Test mode (--allow-sim-route WITHOUT --dry-run-all):
+    # - sim_frontmost ALONE (no sim_route, explicit dry_run=False) forces dry_run_play (or blocked_preplay, NEVER played)
+    # - empty/null sim_route with dry_run=False also forces effectiveDryRun = true
+    # - unknown sim_foo returns bad_sim_field
     with tempfile.TemporaryDirectory(prefix="vn-t02-sim-dry-") as td:
         base = Path(td)
         cache_dir = base / "cache"
@@ -2509,13 +2816,34 @@ def check_speak_policy_arbitration() -> None:
                     break
                 time.sleep(0.05)
             assert os.path.exists(sock)
-            r = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-force-1", "tern_pane": "42", "sim_frontmost": "com.apple.Safari", "sim_route": "airpods_ok"})
-            assert r["status"] == "enqueued", r
-            wait_for_log(
+
+            host_ping = send_uds(sock, {"event": "ping"})
+            expected_action = "dry_run_play" if host_ping["allowed"] else "blocked_preplay"
+
+            # 1) sim_frontmost ALONE without sim_route and with explicit dry_run=False!
+            r_fm_only = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-fm-only", "tern_pane": "42", "sim_frontmost": "com.apple.Safari", "dry_run": False})
+            assert r_fm_only["status"] == "enqueued", r_fm_only
+            rows_fm = wait_for_log(
                 log_path,
-                lambda rows: any(row.get("event_id") == r["event_id"] and row.get("action") == "dry_run_play" for row in rows),
-                desc="sim_frontmost forced dry_run_play without --dry-run-all",
+                lambda rows: any(row.get("event_id") == r_fm_only["event_id"] and row.get("action") == expected_action for row in rows),
+                desc=f"sim_frontmost alone forced {expected_action} without --dry-run-all",
             )
+            assert not any(row.get("action") == "played" for row in rows_fm), "sim_frontmost alone triggered real audio playback!"
+
+            # 2) Empty string / null sim_route with explicit dry_run=False still forces dry-run!
+            for idx_e, empty_val in enumerate(("", None)):
+                r_emp = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"dry-empty-sim-{idx_e}", "sim_route": empty_val, "dry_run": False})
+                assert r_emp["status"] == "enqueued", r_emp
+                rows_emp = wait_for_log(
+                    log_path,
+                    lambda rows, eid=r_emp["event_id"]: any(row.get("event_id") == eid and row.get("action") == expected_action for row in rows),
+                    desc=f"empty sim_route={empty_val!r} forced {expected_action}",
+                )
+                assert not any(row.get("action") == "played" for row in rows_emp), f"Empty sim_route={empty_val!r} triggered real playback!"
+
+            # 3) Unknown sim_* field rejected with bad_sim_field
+            assert send_uds(sock, {"event": "ping", "sim_foo": "x"})["status"] == "bad_sim_field"
+            assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-bad-sim", "sim_foo": None})["status"] == "bad_sim_field"
         finally:
             proc.terminate()
             proc.wait(timeout=3)
@@ -2602,11 +2930,52 @@ def check_speak_policy_arbitration() -> None:
                 m_cmd = _wait_mirror(ctrl, lambda m: m.get("event_id") == "cmd-muted", desc="tern_command muted mirror", collected=mirrors)
                 assert m_cmd["verdict"] == "suppressed_muted", m_cmd
 
-                # External Hook WITHOUT tern_pane must still speak even while Tern is muted!
-                r_ext = send_uds(sock, {"agent": "claude", "event": "stop", "session": "ext-while-muted", "sim_route": "airpods_ok"})
+                # P0-04: Short connection spoofing source="tern_test" MUST be forced to "hook" and suppressed while muted!
+                r_spoof_muted = send_uds(sock, {
+                    "source": "tern_test",
+                    "agent": "claude",
+                    "event": "stop",
+                    "session": "spoof-muted-1",
+                    "tern_pane": pane_big,
+                    "sim_route": "airpods_ok",
+                })
+                assert r_spoof_muted["status"] == "suppressed_muted", (
+                    f"P0-04: short-conn spoofed source=tern_test bypassed muted policy: {r_spoof_muted}"
+                )
+
+                # Control-channel emit rejects invalid source values with bad_source
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "bad-src-1",
+                    "source": "hook",
+                    "agent": "claude",
+                    "event": "stop",
+                    "tern_pane": pane_big,
+                    "sim_route": "airpods_ok",
+                })
+                err_src = ctrl.recv_op("error")
+                assert err_src["status"] == "bad_source" and err_src.get("event_id") == "bad-src-1", err_src
+
+                # External Hook WITHOUT tern_pane must still speak even while Tern is muted,
+                # AND P1-08: must NEVER be mirrored to the Tern control session!
+                r_ext = send_uds(sock, {
+                    "agent": "claude",
+                    "event": "stop",
+                    "session": "ext-while-muted",
+                    "text": "EXTERNAL_SECRET_SUMMARY",
+                    "sim_route": "airpods_ok",
+                })
                 assert r_ext["status"] == "enqueued", r_ext
-                m_ext = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_ext["event_id"] and m.get("verdict") == "dry_run_play", desc="external played while muted", collected=mirrors)
-                assert m_ext["verdict"] == "dry_run_play", m_ext
+                wait_for_log(
+                    log_path,
+                    lambda rows: any(r.get("event_id") == r_ext["event_id"] and r.get("action") == "dry_run_play" for r in rows),
+                    desc="external played while muted",
+                )
+                # Flush control channel via heartbeat and assert external Hook was NEVER mirrored!
+                sync_update(ctrl, {"op": "lease_update", "focused_pane_action": "keep"})
+                assert not any(m.get("event_id") == r_ext["event_id"] for m in mirrors), (
+                    f"P1-08: external no-pane Hook leaked into Tern control session mirrors: {[m for m in mirrors if m.get('event_id') == r_ext['event_id']]}"
+                )
 
                 # tern_test bypasses muted=true, still obeys mic busy/unknown & F0 >= 200 Hz hard gates!
                 ctrl.send_json({"op": "emit", "event_id": "test-ok-muted", "source": "tern_test", "agent": "tern", "event": "stop", "session": "t1", "sim_route": "airpods_ok"})
@@ -2630,6 +2999,13 @@ def check_speak_policy_arbitration() -> None:
                 r_unm = send_uds(sock, {"agent": "claude", "event": "stop", "session": "muted-retry-s", "tern_pane": pane_big, "sim_frontmost": "so.stencil.tern", "sim_route": "airpods_ok"})
                 assert r_unm["status"] == "enqueued", f"suppressed_muted polluted recentKeys: {r_unm}"
                 _wait_mirror(ctrl, lambda m: m.get("event_id") == r_unm["event_id"] and m.get("verdict") == "dry_run_play", desc="unmuted retry played", collected=mirrors)
+
+                # P0-04: Short connection spoofing source="tern_test" MUST still obey Layer 3 same-source dedup!
+                r_sp1 = send_uds(sock, {"source": "tern_test", "agent": "claude", "event": "stop", "session": "spoof-dedup-s", "tern_pane": pane_big, "sim_route": "airpods_ok"})
+                r_sp2 = send_uds(sock, {"source": "tern_test", "agent": "claude", "event": "stop", "session": "spoof-dedup-s", "tern_pane": pane_big, "sim_route": "airpods_ok"})
+                assert r_sp1["status"] == "enqueued" and r_sp2["status"] == "dedup_dropped", (
+                    f"P0-04: short-conn spoofed source=tern_test bypassed Layer 3 dedup: {r_sp1}, {r_sp2}"
+                )
 
                 # 3. mode=unfocused_pane with window_count=1 & focused_pane=pane_big
                 sync_update(ctrl, {
@@ -2973,12 +3349,231 @@ def check_dual_source_fusion_and_holdback() -> None:
                 assert r_after_ev["status"] == "enqueued", f"Queue eviction did not roll back crossSourceRecent: {r_after_ev}"
                 _wait_mirror(ctrl, lambda m: m.get("event_id") == r_after_ev["event_id"] and m.get("verdict") == "dry_run_play", timeout=3.0, desc="post-eviction hook played", collected=mirrors)
 
-            print("[PASS] T2.3: instance-scoped Hook-Backed Pane (Claude->exit->ACP->Claude), 800ms Bash/Edit, stop->error, pending error isolation, 399/400/401ms boundary, route-block & eviction rollback")
+                # --- Case 9 (P0-02): Authoritative daemon execution_generation ---
+                # 9a) Fresh pane receives Hook stop first (daemon gen 0), then native stop carrying execution_generation=1 -> MUST NOT double-speak!
+                pane_gen0 = "520"
+                r_g0_hk = send_uds(sock, {"agent": "claude", "event": "stop", "session": "p02-g0-hk", "tern_pane": pane_gen0, "sim_route": "airpods_ok"})
+                assert r_g0_hk["status"] == "enqueued", r_g0_hk
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == r_g0_hk["event_id"] and m.get("verdict") == "dry_run_play", desc="P0-02 fresh pane hook played", collected=mirrors)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p02-g0-nat-with-gen1",
+                    "source": "tern_native",
+                    "agent": "claude",
+                    "event": "stop",
+                    "session": "p02-g0-nat",
+                    "tern_pane": pane_gen0,
+                    "execution_generation": 1,
+                    "sim_route": "airpods_ok",
+                })
+                m_g0_nat = _wait_mirror(
+                    ctrl,
+                    lambda m: m.get("event_id") == "p02-g0-nat-with-gen1" and m.get("verdict") in ("suppressed_dual_source", "dry_run_play"),
+                    timeout=2.0,
+                    desc="P0-02 fresh pane native suppressed",
+                    collected=mirrors,
+                )
+                assert m_g0_nat["verdict"] == "suppressed_dual_source", f"P0-02 double-spoke on fresh pane when native sent execution_generation=1: {m_g0_nat}"
+
+                # 9b) Advance pane to generation 8 via pane_lifecycle, then simulate plugin reload (new lease)
+                #     sending hookless ACP native stop with client-reset execution_generation=1 -> MUST play (no stale_generation silence)!
+                pane_reload = "521"
+                for _step in range(8):
+                    ctrl.send_json({"op": "pane_lifecycle", "tern_pane": pane_reload, "kind": "agent_exited"})
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 8888})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+            # Open brand new lease simulating plugin hot-reload (Host resets its local generation counter to 1)
+            mirrors_reload: list[dict] = []
+            with ControlClient(sock) as ctrl_reload:
+                ctrl_reload.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "fusion-reloaded-2",
+                    "epoch": 2,
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                })
+                assert ctrl_reload.recv_op("lease_ack")["status"] == "ok"
+                ctrl_reload.send_json({
+                    "op": "emit",
+                    "event_id": "p02-reload-acp-gen1",
+                    "source": "tern_native",
+                    "agent": "tern",
+                    "event": "stop",
+                    "session": "p02-reload-acp",
+                    "tern_pane": pane_reload,
+                    "execution_generation": 1,
+                    "sim_route": "airpods_ok",
+                })
+                m_rel = _wait_mirror(
+                    ctrl_reload,
+                    lambda m: m.get("event_id") == "p02-reload-acp-gen1" and m.get("verdict") in ("dry_run_play", "suppressed_dual_source"),
+                    timeout=2.0,
+                    desc="P0-02 post-reload hookless ACP played",
+                    collected=mirrors_reload,
+                )
+                assert m_rel["verdict"] == "dry_run_play", (
+                    f"P0-02: post-reload hookless ACP went silent with execution_generation=1 after daemon reached gen 8: {m_rel}"
+                )
+
+            print("[PASS] T2.3: instance-scoped Hook-Backed Pane, 800ms Bash/Edit, stop->error, pending error isolation, 399/400/401ms boundary, P0-02 authoritative generation, route-block & eviction rollback")
         finally:
             tts_hold_gate.set()
             tts_stop.set()
             tts_srv.close()
             tts_thread.join(timeout=2.0)
+            proc.terminate()
+            proc.wait(timeout=3)
+
+    # P1-06 regression: tern_native hitting `no_safe_clip` automatically replays suppressed compatible Hook candidate
+    # (and does NOT double-speak when tern_native resolves a valid clip).
+    with tempfile.TemporaryDirectory(prefix="vn-p106-replay-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_claude = cache_dir / "claude_stop.wav"
+        wav_claude.write_bytes(b"RIFF")
+        wav_tern_err = cache_dir / "tern_error.wav"
+        wav_tern_err.write_bytes(b"RIFF")
+        # Deliberately OMIT tern:stop and goose:stop so tern_native(goose, stop) hits no_safe_clip,
+        # while claude:stop IS present and valid. Include tern:error for the positive-confirmation control case.
+        manifest_p106 = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "cs", "wav": str(wav_claude), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:error#0": {"agent": "claude", "event": "error", "voice": "default", "text": "ce", "wav": str(wav_claude), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "te", "wav": str(wav_tern_err), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest_p106), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        tts_sock = base / "tts.sock"
+        gate_enter = threading.Event()
+        gate_go = threading.Event()
+        gate_stop = threading.Event()
+        t_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        t_srv.bind(str(tts_sock))
+        os.chmod(tts_sock, 0o600)
+        t_srv.listen(8)
+        t_srv.settimeout(0.1)
+
+        def _serve_p106_tts() -> None:
+            while not gate_stop.is_set():
+                try:
+                    c, _ = t_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with c:
+                    c.settimeout(1.0)
+                    raw = c.recv(4096)
+                    if b"p106-hold-worker" in raw:
+                        gate_enter.set()
+                        gate_go.wait(timeout=3.0)
+                    try:
+                        c.sendall(b'{"status":"error","error":"no_rt_tts"}\n')
+                    except OSError:
+                        pass
+
+        t_thr = threading.Thread(target=_serve_p106_tts, daemon=True)
+        t_thr.start()
+        proc = subprocess.Popen(
+            [
+                str(DAEMON_BIN),
+                "--base-dir", str(base),
+                "--tts-sock", str(tts_sock),
+                "--allow-sim-route",
+                "--dry-run-all",
+                "--holdback-ms", "40",
+                "--lease-ttl-sec", "30.0",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            mirrors_p106: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "p106-1",
+                    "epoch": 1,
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                })
+                assert ctrl.recv_op("lease_ack")["status"] == "ok"
+
+                # 1) Pause workerLoop on a blocker event
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-blk-1", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0), "Worker did not enter P1-06 TTS gate"
+
+                # 2) Enqueue tern_native(goose, stop) on pane 750 -> after 40ms Holdback enters queue (unconfirmed!)
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p106-nat-noclip",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "stop",
+                    "session": "p106-n1",
+                    "tern_pane": "750",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-noclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 native enqueued", collected=mirrors_p106)
+
+                # 3) While native is queued (unconfirmed), send compatible Hook (claude, stop) on SAME pane 750 -> suppressed_dual_source & stored as candidate!
+                r_hk_cand = send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-hk1", "tern_pane": "750", "sim_route": "airpods_ok"})
+                assert r_hk_cand["status"] == "suppressed_dual_source", r_hk_cand
+
+                # 4) Release workerLoop -> native hits no_safe_clip -> Hook candidate MUST automatically re-enqueue & dry_run_play!
+                gate_go.set()
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-noclip" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="p106 native no_safe_clip", collected=mirrors_p106)
+                m_replay = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_hk_cand["event_id"] and m.get("verdict") == "dry_run_play", timeout=2.0, desc="p106 hook candidate replayed", collected=mirrors_p106)
+                assert m_replay["verdict"] == "dry_run_play", m_replay
+
+                # 5) Control case: when tern_native DOES have a valid clip (tern:error), candidate is discarded (NO double-speak!)
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-blk-2", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p106-nat-okclip",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "error",
+                    "session": "p106-n2",
+                    "tern_pane": "751",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 valid native enqueued", collected=mirrors_p106)
+                r_hk_no_replay = send_uds(sock, {"agent": "claude", "event": "error", "session": "p106-hk2", "tern_pane": "751", "sim_route": "airpods_ok"})
+                assert r_hk_no_replay["status"] == "suppressed_dual_source", r_hk_no_replay
+                gate_go.set()
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="p106 valid native played", collected=mirrors_p106)
+                time.sleep(0.15)
+                rows_p106 = read_logs(log_path)
+                assert not any(r.get("event_id") == r_hk_no_replay["event_id"] and r.get("action") == "dry_run_play" for r in rows_p106), (
+                    "P1-06: Hook candidate wrongly replayed even though tern_native resolved a valid clip!"
+                )
+            print("[PASS] P1-06: no_safe_clip automatically replays compatible suppressed Hook candidate (and confirmed clip suppresses replay)")
+        finally:
+            gate_go.set()
+            gate_stop.set()
+            t_srv.close()
+            t_thr.join(timeout=2.0)
             proc.terminate()
             proc.wait(timeout=3)
 
@@ -3106,13 +3701,29 @@ def check_neutral_fallback_and_readiness() -> None:
                 cl_rows = wait_for_log(log_path, lambda rs, eid=r_cl["event_id"]: any(x.get("event_id") == eid and x.get("action") == "dry_run_play" for x in rs), desc="log claude own pool")
                 assert next(x for x in cl_rows if x.get("event_id") == r_cl["event_id"] and x.get("action") == "dry_run_play")["wav"] == str(wavs["claude_stop"])
 
-                # External unknown agent WITHOUT tern_pane (while lease IS active & all 6 tern:* pools ready!) MUST return no_safe_clip
-                for ext_ev in ("stop", "error", "needs_input", "permission_prompt"):
-                    r_ext = send_uds(sock, {"agent": "goose", "event": ext_ev, "session": f"ext-nopane-{ext_ev}", "sim_route": "airpods_ok"})
+                # External unknown agent AND P1-07 reserved agent="tern" WITHOUT tern_pane (while lease IS active & all 6 tern:* pools ready!) MUST return no_safe_clip
+                for ext_ag, ext_ev in (
+                    ("goose", "stop"),
+                    ("goose", "error"),
+                    ("goose", "needs_input"),
+                    ("goose", "permission_prompt"),
+                    ("tern", "stop"),
+                    ("tern", "error"),
+                    ("tern", "command_finished"),
+                    ("tern", "command_failed"),
+                    ("tern", "needs_input"),
+                    ("tern", "permission_prompt"),
+                ):
+                    r_ext = send_uds(sock, {"agent": ext_ag, "event": ext_ev, "session": f"ext-nopane-{ext_ag}-{ext_ev}", "sim_route": "airpods_ok"})
                     assert r_ext["status"] == "enqueued", r_ext
-                    wait_for_log(log_path, lambda rs, eid=r_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"external no-pane {ext_ev} no_safe_clip")
+                    wait_for_log(log_path, lambda rs, eid=r_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"external no-pane {ext_ag}:{ext_ev} no_safe_clip")
 
-            # Close lease: without active lease, even a stale tern_pane on unknown agent MUST return no_safe_clip
+                # External short-conn spoofing source="tern_test" + agent="tern" without tern_pane MUST also return no_safe_clip!
+                r_ext_spoof = send_uds(sock, {"source": "tern_test", "agent": "tern", "event": "stop", "session": "ext-spoof-tern", "sim_route": "airpods_ok"})
+                assert r_ext_spoof["status"] == "enqueued", r_ext_spoof
+                wait_for_log(log_path, lambda rs, eid=r_ext_spoof["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc="external spoofed tern_test+tern no_safe_clip")
+
+            # Close lease: without active lease, even a stale tern_pane on unknown agent OR agent="tern" MUST return no_safe_clip
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if send_uds(sock, {"agent": "claude", "event": "ping"})["lease_active"] is False:
@@ -3120,10 +3731,11 @@ def check_neutral_fallback_and_readiness() -> None:
                 time.sleep(0.03)
             assert send_uds(sock, {"agent": "claude", "event": "ping"})["lease_active"] is False
 
-            for label, extra in (("stale-pane", {"tern_pane": "701"}), ("no-pane", {})):
-                r_nl = send_uds(sock, {"agent": "goose", "event": "stop", "session": f"nolease-{label}", "sim_route": "airpods_ok", **extra})
-                assert r_nl["status"] == "enqueued", r_nl
-                wait_for_log(log_path, lambda rs, eid=r_nl["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"no-lease {label} no_safe_clip")
+            for ag_nl in ("goose", "tern"):
+                for label, extra in (("stale-pane", {"tern_pane": "701"}), ("no-pane", {})):
+                    r_nl = send_uds(sock, {"agent": ag_nl, "event": "stop", "session": f"nolease-{ag_nl}-{label}", "sim_route": "airpods_ok", **extra})
+                    assert r_nl["status"] == "enqueued", r_nl
+                    wait_for_log(log_path, lambda rs, eid=r_nl["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs), desc=f"no-lease {ag_nl} {label} no_safe_clip")
 
             print("[PASS] T3.1: 6-pool readiness, Tern-governed unknown ACP fallback, own-pool precedence & external zero regression")
         finally:
@@ -3322,6 +3934,8 @@ def main() -> None:
 
     # MEDIUM-05: Execute production Swift evaluateRouteSnapshots() directly across 14 device/mic snapshots
     subprocess.check_call([str(DAEMON_BIN), "--self-test-route"])
+    # P1-05 & P1-14: Execute Swift handlePlayInterruptedRoute() self-test (dedup rollback + route_state push + no text leak)
+    subprocess.check_call([str(DAEMON_BIN), "--self-test-interrupt"])
 
     # Check --check-route schema includes fail-closed mic_state and require_headphones toggle
     route_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route"]).decode("utf-8"))

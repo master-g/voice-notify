@@ -535,11 +535,87 @@ private struct BridgeWriteQueue {
     }
 }
 
-private func isLeaseSupersededFrame(_ lineData: Data) -> Bool {
-    guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
-        return false
+private struct BridgeStdoutQueue {
+    var active: Data? = nil
+    var offset: Int = 0
+    var controlFrames: [Data] = []
+    var controlBytes: Int = 0
+    var mirrorFrames: [Data] = []
+    var mirrorBytes: Int = 0
+    let maxControlFrames: Int = 256
+    let maxControlBytes: Int = 512 * 1024
+    let maxMirrorFrames: Int = 64
+    let maxMirrorBytes: Int = 256 * 1024
+
+    var hasData: Bool { active != nil || !controlFrames.isEmpty || !mirrorFrames.isEmpty }
+    var isControlFull: Bool { controlFrames.count >= maxControlFrames || controlBytes >= maxControlBytes }
+
+    mutating func enqueueControl(_ frame: Data, dropPendingMirrors: Bool = false) {
+        if dropPendingMirrors {
+            mirrorFrames.removeAll(keepingCapacity: false)
+            mirrorBytes = 0
+        }
+        controlFrames.append(frame)
+        controlBytes += frame.count
     }
-    return (obj["op"] as? String) == "lease_superseded"
+
+    mutating func enqueueMirror(_ frame: Data) {
+        guard frame.count <= maxMirrorBytes else { return }
+        while mirrorFrames.count >= maxMirrorFrames || (mirrorBytes + frame.count > maxMirrorBytes && !mirrorFrames.isEmpty) {
+            let dropped = mirrorFrames.removeFirst()
+            mirrorBytes -= dropped.count
+        }
+        mirrorFrames.append(frame)
+        mirrorBytes += frame.count
+    }
+
+    mutating func flush(to fd: Int32) -> BridgeFlushStatus {
+        while true {
+            if active == nil {
+                if !controlFrames.isEmpty {
+                    let next = controlFrames.removeFirst()
+                    controlBytes -= next.count
+                    active = next
+                    offset = 0
+                } else if !mirrorFrames.isEmpty {
+                    let next = mirrorFrames.removeFirst()
+                    mirrorBytes -= next.count
+                    active = next
+                    offset = 0
+                } else {
+                    return .drained
+                }
+            }
+            guard let frame = active else { return .drained }
+            let remaining = frame.count - offset
+            let n: Int = frame.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.write(fd, base.advanced(by: offset), remaining)
+            }
+            if n > 0 {
+                offset += n
+                if offset >= frame.count {
+                    active = nil
+                    offset = 0
+                }
+                continue
+            } else if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return .wouldBlock }
+                return .brokenPipe
+            } else {
+                return .brokenPipe
+            }
+        }
+    }
+}
+
+private func parseBridgeFrameOp(_ lineData: Data) -> String? {
+    guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+        return nil
+    }
+    return obj["op"] as? String
 }
 
 private func runBridgeMode(sockPath: String) -> Never {
@@ -572,7 +648,7 @@ private func runBridgeMode(sockPath: String) -> Never {
     var stdinBuf = Data()
     var sockBuf = Data()
     var toSock = BridgeWriteQueue(maxFrames: 128, maxBytes: 256 * 1024)
-    var toStdout = BridgeWriteQueue(maxFrames: 128, maxBytes: 512 * 1024)
+    var toStdout = BridgeStdoutQueue()
     var sockEOF = false
     var gotSuperseded = false
     var drainDeadline: TimeInterval? = nil
@@ -583,7 +659,52 @@ private func runBridgeMode(sockPath: String) -> Never {
         exit(code)
     }
 
+    func drainStdinFrames() {
+        while !toSock.isFull, let nlIdx = stdinBuf.firstIndex(of: 0x0A) {
+            if nlIdx - stdinBuf.startIndex > 16_384 {
+                closeAndExit(1)
+            }
+            let frame = Data(stdinBuf[stdinBuf.startIndex...nlIdx])
+            stdinBuf.removeSubrange(stdinBuf.startIndex...nlIdx)
+            toSock.enqueue(frame)
+        }
+        if stdinBuf.count > 16_384 {
+            closeAndExit(1)
+        }
+    }
+
+    func drainSockFrames() {
+        while !gotSuperseded && !toStdout.isControlFull, let nlIdx = sockBuf.firstIndex(of: 0x0A) {
+            if nlIdx - sockBuf.startIndex > 65_536 {
+                sockEOF = true
+                return
+            }
+            let linePayload = Data(sockBuf[sockBuf.startIndex..<nlIdx])
+            let frame = Data(sockBuf[sockBuf.startIndex...nlIdx])
+            sockBuf.removeSubrange(sockBuf.startIndex...nlIdx)
+            let op = parseBridgeFrameOp(linePayload)
+            if op == "mirror_event" {
+                toStdout.enqueueMirror(frame)
+            } else {
+                let isSup = (op == "lease_superseded")
+                if isSup {
+                    gotSuperseded = true
+                }
+                toStdout.enqueueControl(frame, dropPendingMirrors: isSup)
+            }
+        }
+        if sockBuf.count > 65_536 {
+            sockEOF = true
+        }
+    }
+
     while bridgeStopFlag == 0 {
+        if !stdinBuf.isEmpty && !toSock.isFull {
+            drainStdinFrames()
+        }
+        if !sockBuf.isEmpty && !gotSuperseded && !toStdout.isControlFull {
+            drainSockFrames()
+        }
         if sockEOF || gotSuperseded {
             if !toStdout.hasData {
                 closeAndExit(0)
@@ -600,7 +721,8 @@ private func runBridgeMode(sockPath: String) -> Never {
         let stdoutEvents: Int16 = toStdout.hasData ? Int16(POLLOUT) : 0
         var sockEvents: Int16 = 0
         if !sockEOF {
-            if !gotSuperseded && !toStdout.isFull {
+            // Keep reading daemon frames while control queue has capacity so control frames never stall behind mirrors.
+            if !gotSuperseded && !toStdout.isControlFull {
                 sockEvents |= Int16(POLLIN)
             }
             if toSock.hasData {
@@ -631,17 +753,7 @@ private func runBridgeMode(sockPath: String) -> Never {
                 let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
                 if n > 0 {
                     stdinBuf.append(contentsOf: chunk[0..<n])
-                    while let nlIdx = stdinBuf.firstIndex(of: 0x0A) {
-                        if nlIdx - stdinBuf.startIndex > 16_384 {
-                            closeAndExit(1)
-                        }
-                        let frame = Data(stdinBuf[stdinBuf.startIndex...nlIdx])
-                        stdinBuf.removeSubrange(stdinBuf.startIndex...nlIdx)
-                        toSock.enqueue(frame)
-                    }
-                    if stdinBuf.count > 16_384 {
-                        closeAndExit(1)
-                    }
+                    drainStdinFrames()
                     if !sockEOF && toSock.hasData {
                         if toSock.flush(to: sockFD) == .brokenPipe {
                             sockEOF = true
@@ -670,6 +782,9 @@ private func runBridgeMode(sockPath: String) -> Never {
             if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
                 closeAndExit(0)
             }
+            if !sockBuf.isEmpty && !gotSuperseded && !toStdout.isControlFull {
+                drainSockFrames()
+            }
         }
 
         // 3. Multiplex sockFD write & read.
@@ -679,29 +794,16 @@ private func runBridgeMode(sockPath: String) -> Never {
                 if toSock.flush(to: sockFD) == .brokenPipe {
                     sockEOF = true
                 }
+                if !stdinBuf.isEmpty && !toSock.isFull {
+                    drainStdinFrames()
+                }
             }
             if !sockEOF && (sockRev & Int16(POLLIN)) != 0 {
-                while !toStdout.isFull && !gotSuperseded {
+                while !toStdout.isControlFull && !gotSuperseded {
                     let n = Darwin.read(sockFD, &chunk, chunk.count)
                     if n > 0 {
                         sockBuf.append(contentsOf: chunk[0..<n])
-                        while let nlIdx = sockBuf.firstIndex(of: 0x0A) {
-                            if nlIdx - sockBuf.startIndex > 65_536 {
-                                sockEOF = true
-                                break
-                            }
-                            let linePayload = Data(sockBuf[sockBuf.startIndex..<nlIdx])
-                            let frame = Data(sockBuf[sockBuf.startIndex...nlIdx])
-                            sockBuf.removeSubrange(sockBuf.startIndex...nlIdx)
-                            if isLeaseSupersededFrame(linePayload) {
-                                gotSuperseded = true
-                            }
-                            toStdout.enqueue(frame)
-                        }
-                        if sockBuf.count > 65_536 {
-                            sockEOF = true
-                            break
-                        }
+                        drainSockFrames()
                         if toStdout.hasData {
                             if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
                                 closeAndExit(0)

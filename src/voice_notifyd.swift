@@ -659,6 +659,45 @@ struct CrossSourceEntry {
     let eventId: String
     let source: String
     let recordedAt: TimeInterval
+    var confirmed: Bool
+}
+
+struct PendingCrossSourceCandidate {
+    let blockingEventId: String
+    let leaseClient: String
+    let leaseSessionId: UInt64
+    let leaseEpoch: Int
+    let eventId: String
+    let source: String
+    let agent: String
+    let event: String
+    let session: String
+    let ternPane: String
+    let generation: Int
+    let crossSourceKey: CrossSourceKey
+    let nativeObserved: Bool
+    let nativeNotificationClass: String
+    let commandName: String?
+    let tookMs: Int?
+    let exitStatus: Int?
+    let project: String?
+    let tool: String?
+    let dedupTool: String?
+    let text: String?
+    let isQuestion: Bool
+    let simulatedRoute: String?
+    let simulatedRoutePost: String?
+    let effectiveFrontmost: String?
+    let dryRun: Bool
+    let recordedAt: TimeInterval
+}
+
+struct RouteAndPoolSnapshot {
+    let route: [String: Any]
+    let clips: Int
+    let pools: Int
+    let ternReady: Bool
+    let ternAvailable: [String]
 }
 
 enum SimFrontmostOverride: Equatable {
@@ -674,6 +713,8 @@ struct QueuedEvent {
     let session: String
     let ternPane: String?
     let ternGoverned: Bool
+    let leaseClient: String?
+    let leaseSessionId: UInt64?
     let leaseEpoch: Int?
     let crossSourceKey: CrossSourceKey?
     let nativeObserved: Bool
@@ -727,6 +768,7 @@ let crossSourceDedupWindowSec: TimeInterval = 3.0
 let hookBackedTTLSec: TimeInterval = 6.0 * 3600.0
 let maxHookBackedInstances = 512
 let maxCrossSourceRecent = 256
+let maxPendingCrossSourceCandidates = 64
 let maxPendingHoldbacks = 128
 let maxTrackedPanes = 1024
 let maxControlSessions = 8
@@ -734,6 +776,8 @@ let maxMirrorQueueItems = 64
 let maxMirrorQueueBytes = 256 * 1024
 let maxControlQueueFrames = 256
 let maxTernPaneID: UInt64 = 9_007_199_254_740_991
+let knownSimKeys: Set<String> = ["sim_route", "sim_route_post", "sim_frontmost"]
+let validControlEmitSources: Set<String> = ["tern_native", "tern_command", "tern_test"]
 let validPaneLifecycleKinds: Set<String> = [
     "command_finished",
     "agent_exited",
@@ -957,9 +1001,11 @@ final class LeaseSession {
     private var readSourceSuspended = true
     private var writeSourceSuspended = true
     private var remainingCancelHandlers = 0
+    private var started = false
     private var fdClosed = false
     private var closing = false
     private var closeAfterDrain = false
+    private var onPhysicalClose: (() -> Void)?
 
     private var readBuf = Data()
     private var activeFrame: Data? = nil
@@ -968,28 +1014,67 @@ final class LeaseSession {
     private var mirrorFrames: [Data] = []
     private var mirrorBytes: Int = 0
     private(set) var droppedMirrorFrames: Int = 0
+    private(set) var writeWouldBlockCount: Int = 0
+    private(set) var partialWriteCount: Int = 0
 
     var onFrame: ((LeaseSession, String) -> Void)?
     var onDisconnect: ((LeaseSession, String) -> Void)?
     var onTTLTimeout: ((LeaseSession) -> Void)?
     var onFullyClosed: ((LeaseSession) -> Void)?
 
-    init(id: UInt64, fd: Int32, client: String, connId: String, epoch: Int, queue: DispatchQueue) {
+    init(
+        id: UInt64,
+        fd: Int32,
+        client: String,
+        connId: String,
+        epoch: Int,
+        queue: DispatchQueue,
+        onPhysicalClose: (() -> Void)? = nil
+    ) {
         self.id = id
         self.fd = fd
         self.client = client
         self.connId = connId
         self.epoch = epoch
         self.queue = queue
+        self.onPhysicalClose = onPhysicalClose
     }
 
-    func start(initialLeftover: Data, ttlSec: TimeInterval) {
+    private func closeFDOnce() {
+        guard !fdClosed else { return }
+        fdClosed = true
+        Darwin.close(fd)
+        let physCb = onPhysicalClose
+        onPhysicalClose = nil
+        physCb?()
+    }
+
+    /// Safe two-stage preparation & activation (P0-01):
+    /// 1) Set O_NONBLOCK and SO_NOSIGPIPE, abort immediately on any failure.
+    /// 2) Create and register both DispatchSources + cancel handlers (remainingCancelHandlers = 2).
+    /// 3) Only after FD & sources are ready, enqueue the initial control frame (e.g. lease_ack) and ingest leftover.
+    /// 4) Activate read source only if session is still open.
+    @discardableResult
+    func prepareAndStart(
+        initialAck: Data?,
+        closeAfterAck: Bool = false,
+        initialLeftover: Data,
+        ttlSec: TimeInterval
+    ) -> Bool {
+        guard !closing && !started && !fdClosed else { return false }
+
         let origFlags = fcntl(fd, F_GETFL, 0)
-        if origFlags >= 0 {
-            _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+        guard origFlags >= 0, fcntl(fd, F_SETFL, origFlags | O_NONBLOCK) == 0 else {
+            onDisconnect?(self, "fcntl_nonblock_failed")
+            closeNow()
+            return false
         }
         var noSigPipe: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            onDisconnect?(self, "setsockopt_failed")
+            closeNow()
+            return false
+        }
 
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
@@ -998,15 +1083,13 @@ final class LeaseSession {
         self.readSourceSuspended = true
         self.writeSourceSuspended = true
         self.remainingCancelHandlers = 2
+        self.started = true
 
         let handleSourceCancelled: () -> Void = { [weak self] in
             guard let self = self else { return }
             self.remainingCancelHandlers -= 1
             if self.remainingCancelHandlers == 0 {
-                if !self.fdClosed {
-                    self.fdClosed = true
-                    Darwin.close(self.fd)
-                }
+                self.closeFDOnce()
                 self.readSource = nil
                 self.writeSource = nil
                 let cb = self.onFullyClosed
@@ -1023,9 +1106,18 @@ final class LeaseSession {
         rs.setEventHandler { [weak self] in self?.handleReadable() }
         ws.setEventHandler { [weak self] in self?.flushWrites() }
 
-        resetTTL(ttlSec)
+        if !closeAfterAck {
+            resetTTL(ttlSec)
+        }
 
-        if !initialLeftover.isEmpty {
+        if let ack = initialAck {
+            enqueueControl(ack, closeAfter: closeAfterAck)
+            if closing {
+                return false
+            }
+        }
+
+        if !closing && !closeAfterDrain && !initialLeftover.isEmpty {
             ingestBytes(initialLeftover)
         }
 
@@ -1035,7 +1127,10 @@ final class LeaseSession {
                 readSourceSuspended = false
             }
         }
-        flushWrites()
+        if !closing {
+            flushWrites()
+        }
+        return !closing
     }
 
     func resetTTL(_ ttlSec: TimeInterval) {
@@ -1053,7 +1148,7 @@ final class LeaseSession {
     }
 
     func enqueueControl(_ frame: Data, closeAfter: Bool = false) {
-        guard !closing else { return }
+        guard !closing && started else { return }
         if controlFrames.count >= maxControlQueueFrames {
             onDisconnect?(self, "control_queue_overflow")
             closeNow()
@@ -1073,7 +1168,7 @@ final class LeaseSession {
     }
 
     func enqueueMirror(_ frame: Data) {
-        guard !closing && !closeAfterDrain else { return }
+        guard !closing && !closeAfterDrain && started else { return }
         guard frame.count <= maxMirrorQueueBytes else {
             droppedMirrorFrames += 1
             return
@@ -1089,7 +1184,11 @@ final class LeaseSession {
     }
 
     func supersedeAndClose(frame: Data) {
-        guard !closing else { return }
+        guard !closing && !closeAfterDrain else { return }
+        if !started {
+            _ = prepareAndStart(initialAck: frame, closeAfterAck: true, initialLeftover: Data(), ttlSec: 0)
+            return
+        }
         ttlTimer?.cancel()
         ttlTimer = nil
         closeAfterDrain = true
@@ -1125,10 +1224,7 @@ final class LeaseSession {
         drainTimer = nil
 
         if remainingCancelHandlers == 0 {
-            if !fdClosed {
-                fdClosed = true
-                Darwin.close(fd)
-            }
+            closeFDOnce()
             let cb = onFullyClosed
             onFrame = nil
             onDisconnect = nil
@@ -1249,6 +1345,9 @@ final class LeaseSession {
                 return Darwin.write(fd, base.advanced(by: activeOffset), remaining)
             }
             if written > 0 {
+                if written < remaining {
+                    partialWriteCount += 1
+                }
                 activeOffset += written
                 if activeOffset >= frame.count {
                     activeFrame = nil
@@ -1259,6 +1358,7 @@ final class LeaseSession {
                 let err = errno
                 if err == EINTR { continue }
                 if err == EAGAIN || err == EWOULDBLOCK {
+                    writeWouldBlockCount += 1
                     if writeSourceSuspended, let ws = writeSource {
                         ws.resume()
                         writeSourceSuspended = false
@@ -1277,25 +1377,25 @@ final class LeaseSession {
     }
 }
 
-private func hasSimFields(_ json: [String: Any]) -> Bool {
-    if let v = json["sim_route"] {
-        if let s = v as? String {
-            if !s.isEmpty { return true }
-        } else if !(v is NSNull) {
-            return true
-        }
+private enum SimFieldCheckResult {
+    case none
+    case allowed
+    case disabled
+    case badField
+}
+
+private func inspectSimFields(_ json: [String: Any], allowSimRoute: Bool) -> SimFieldCheckResult {
+    let simKeys = json.keys.filter { $0.hasPrefix("sim_") }
+    if simKeys.isEmpty {
+        return .none
     }
-    if let v = json["sim_route_post"] {
-        if let s = v as? String {
-            if !s.isEmpty { return true }
-        } else if !(v is NSNull) {
-            return true
-        }
+    if !allowSimRoute {
+        return .disabled
     }
-    if json["sim_frontmost"] != nil {
-        return true
+    for k in simKeys where !knownSimKeys.contains(k) {
+        return .badField
     }
-    return false
+    return .allowed
 }
 
 private func eventPriority(_ event: String) -> Int {
@@ -1374,19 +1474,39 @@ final class VoiceNotifyDaemon {
 
     private let logQueue = DispatchQueue(label: "voice-notifyd.log", qos: .utility)
     private let controlQueue = DispatchQueue(label: "voice-notifyd.control", qos: .userInitiated)
+    private let routeRefreshQueue = DispatchQueue(label: "voice-notifyd.route-refresh", qos: .utility)
     private let holdbackQueue = DispatchQueue(label: "voice-notifyd.holdback", qos: .userInitiated)
     private let frontmostTracker = FrontmostAppTracker()
     private let logLock = NSLock()
     private let cleanupLock = NSLock()
     private let isoFormatter = ISO8601DateFormatter()
 
+    // Protected by `lock`:
+    private var cachedRoutePoolSnap: RouteAndPoolSnapshot = RouteAndPoolSnapshot(
+        route: [
+            "allowed": false,
+            "reason": "initializing",
+            "output": "",
+            "transport": "unknown",
+            "mic_busy": false,
+            "mic_state": "unknown(-1)",
+            "require_headphones": false,
+        ],
+        clips: 0,
+        pools: 0,
+        ternReady: false,
+        ternAvailable: []
+    )
+
     // Protected by `cond` (single arbitration lock):
     private var nextLeaseSessionID: UInt64 = 1
+    private var liveControlFDs: Int = 0
     private var activeLeases: [String: LeaseState] = [:]
     private var activeSessionsByClient: [String: LeaseSession] = [:]
     private var paneGenerations: [String: Int] = [:]
     private var hookBackedInstances: [HookInstanceKey: TimeInterval] = [:]
     private var crossSourceRecent: [CrossSourceKey: CrossSourceEntry] = [:]
+    private var pendingCrossSourceCandidates: [CrossSourceKey: PendingCrossSourceCandidate] = [:]
     private var pendingHoldbacks: [UInt64: PendingHoldback] = [:]
     private var nextHoldbackID: UInt64 = 1
     // Accessed strictly on `controlQueue`:
@@ -1598,11 +1718,12 @@ final class VoiceNotifyDaemon {
         }
     }
 
-    private func resolveExactClip(agent: String, event: String) -> CacheEntry? {
+    private func resolveExactClip(agent: String, event: String, allowTernNamespace: Bool) -> CacheEntry? {
         loadManifestIfNeeded(force: false)
         lock.lock()
         defer { lock.unlock() }
         if agent == "tern" {
+            guard allowTernNamespace else { return nil }
             switch event {
             case "command_failed", "command_finished", "error", "needs_input", "permission_prompt", "stop":
                 return pickVariantLocked(poolKey: "tern:\(event)")
@@ -1622,6 +1743,7 @@ final class VoiceNotifyDaemon {
         lock.lock()
         defer { lock.unlock() }
         if agent == "tern" {
+            guard allowTernFallback else { return nil }
             return resolveTernClipLocked(event: event)
         }
         if let exact = pickVariantLocked(poolKey: "\(agent):\(event)") { return exact }
@@ -1640,6 +1762,9 @@ final class VoiceNotifyDaemon {
     }
 
     private func requestRuntimeTTS(_ item: QueuedEvent) -> RuntimeClip? {
+        if item.agent == "tern" && !item.ternGoverned {
+            return nil
+        }
         guard useTTS, access(ttsSockPath, F_OK) == 0 else { return nil }
         var req: [String: Any] = [
             "op": "synthesize",
@@ -1761,15 +1886,143 @@ final class VoiceNotifyDaemon {
         return (clips, pools, ternReady, ternAvailable)
     }
 
+    /// Runs CoreAudio route inspection & manifest reload OFF `controlQueue` and publishes an immutable cache snapshot.
+    private func refreshRouteAndPoolSnapshotSync() -> (verdict: RouteVerdict, snap: RouteAndPoolSnapshot) {
+        let v = checkRoute(requireHeadphones: requireHeadphones)
+        let ms = manifestStatusSnapshot()
+        let snap = RouteAndPoolSnapshot(
+            route: routeSnapshotDict(v),
+            clips: ms.clips,
+            pools: ms.pools,
+            ternReady: ms.ternReady,
+            ternAvailable: ms.ternAvailable
+        )
+        lock.lock()
+        cachedRoutePoolSnap = snap
+        lock.unlock()
+        return (v, snap)
+    }
+
+    /// Fast lock-only read of the latest cached snapshot (zero CoreAudio or disk I/O; safe on `controlQueue`).
+    private func readCachedRoutePoolSnapshot() -> RouteAndPoolSnapshot {
+        lock.lock()
+        let snap = cachedRoutePoolSnap
+        lock.unlock()
+        return snap
+    }
+
+    private func updateCachedRoute(_ v: RouteVerdict) -> RouteAndPoolSnapshot {
+        lock.lock()
+        let (ternReady, ternAvailable) = ternPoolsSnapshotLocked()
+        let snap = RouteAndPoolSnapshot(
+            route: routeSnapshotDict(v),
+            clips: manifestClipCount,
+            pools: manifestPools.count,
+            ternReady: ternReady,
+            ternAvailable: ternAvailable
+        )
+        cachedRoutePoolSnap = snap
+        lock.unlock()
+        return snap
+    }
+
+    private func broadcastRouteStateToActiveLeases(snap: RouteAndPoolSnapshot) {
+        cond.lock()
+        let activeSessionIds = Set(activeLeases.values.map { $0.sessionId })
+        cond.unlock()
+        guard !activeSessionIds.isEmpty else { return }
+
+        let obj: [String: Any] = [
+            "op": "route_state",
+            "route": snap.route,
+            "tern_pools_ready": snap.ternReady,
+            "tern_pools_available": snap.ternAvailable,
+            "clips": snap.clips,
+            "pools": snap.pools,
+        ]
+        guard let frame = encodeJSONLine(obj) else { return }
+        controlQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.cond.lock()
+            let currentIds = Set(self.activeLeases.values.map { $0.sessionId })
+            self.cond.unlock()
+            for sid in currentIds {
+                if let session = self.controlSessions[sid] {
+                    session.enqueueControl(frame)
+                }
+            }
+        }
+    }
+
+    private enum AsyncRouteReplyKind {
+        case none
+        case heartbeatAck
+        case routeState(reqId: String?)
+    }
+
+    private func scheduleAsyncRouteRefresh(
+        sessionId: UInt64?,
+        client: String?,
+        reply: AsyncRouteReplyKind
+    ) {
+        routeRefreshQueue.async { [weak self] in
+            guard let self = self else { return }
+            let (_, snap) = self.refreshRouteAndPoolSnapshotSync()
+            guard let sid = sessionId, let cli = client else { return }
+            let frame: Data?
+            switch reply {
+            case .none:
+                return
+            case .heartbeatAck:
+                let ackObj: [String: Any] = [
+                    "op": "heartbeat_ack",
+                    "status": "ok",
+                    "route": snap.route,
+                    "tern_pools_ready": snap.ternReady,
+                    "tern_pools_available": snap.ternAvailable,
+                ]
+                frame = encodeJSONLine(ackObj)
+            case .routeState(let reqId):
+                var obj: [String: Any] = [
+                    "op": "route_state",
+                    "route": snap.route,
+                    "tern_pools_ready": snap.ternReady,
+                    "tern_pools_available": snap.ternAvailable,
+                    "clips": snap.clips,
+                    "pools": snap.pools,
+                ]
+                if let rid = reqId {
+                    obj["req_id"] = rid
+                }
+                frame = encodeJSONLine(obj)
+            }
+            guard let replyFrame = frame else { return }
+            self.controlQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.cond.lock()
+                let stillActive = self.running && self.activeLeases[cli]?.sessionId == sid
+                self.cond.unlock()
+                guard stillActive, let session = self.controlSessions[sid] else { return }
+                session.enqueueControl(replyFrame)
+            }
+        }
+    }
+
     private func tryParseLeaseOpen(_ raw: String) -> LeaseOpenParseResult? {
         guard let data = raw.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (json["op"] as? String) == "lease_open" else {
             return nil
         }
-        if hasSimFields(json) && !allowSimRoute {
+        switch inspectSimFields(json, allowSimRoute: allowSimRoute) {
+        case .disabled:
             logAsync(["action": "sim_route_rejected", "op": "lease_open"])
             return .reject("{\"status\":\"sim_route_disabled\"}\n")
+        case .badField:
+            logAsync(["action": "bad_sim_field", "op": "lease_open"])
+            return .reject("{\"status\":\"bad_sim_field\"}\n")
+        case .none, .allowed:
+            break
         }
         guard exactInt(json["protocol"]) == bridgeProtocolVersion else {
             return .reject("{\"status\":\"protocol_error\"}\n")
@@ -1839,20 +2092,31 @@ final class VoiceNotifyDaemon {
     }
 
     /// Exclusively takes ownership of `fd` if returning `true`.
-    /// Atomically swaps `activeLeases[client]` under `cond` before dispatching non-blocking I/O onto `controlQueue`.
+    /// Atomically swaps `activeLeases[client]`, reserves `liveControlFDs`, and enqueues the async
+    /// `controlQueue` initialization closure INSIDE `cond` (strict FIFO, never blocking under lock).
     private func acceptLease(fd: Int32, openReq: LeaseOpenRequest, leftover: Data) -> Bool {
         var cancelledHoldbacks: [PendingHoldback] = []
+        let sessionId: UInt64
+        let existing: LeaseSession?
+
         cond.lock()
         guard running else {
             cond.unlock()
             return false
         }
-        let existing = activeSessionsByClient[openReq.client]
+        existing = activeSessionsByClient[openReq.client]
         if existing == nil && activeLeases.count >= maxControlSessions {
             cond.unlock()
             return false
         }
-        let sessionId = nextLeaseSessionID
+        // P1-02: Enforce hard physical FD limit across all active & draining control sessions (including same-client rapid supersedure).
+        if liveControlFDs >= maxControlSessions {
+            cond.unlock()
+            return false
+        }
+        liveControlFDs += 1
+
+        sessionId = nextLeaseSessionID
         nextLeaseSessionID += 1
         let now = monotonicNow()
         let leaseState = LeaseState(
@@ -1873,38 +2137,30 @@ final class VoiceNotifyDaemon {
             client: openReq.client,
             connId: openReq.connId,
             epoch: openReq.epoch,
-            queue: controlQueue
+            queue: controlQueue,
+            onPhysicalClose: { [weak self] in
+                guard let self = self else { return }
+                self.cond.lock()
+                self.liveControlFDs = max(0, self.liveControlFDs - 1)
+                self.cond.unlock()
+            }
         )
         activeLeases[openReq.client] = leaseState
         activeSessionsByClient[openReq.client] = session
         if let old = existing {
             cancelledHoldbacks = extractHoldbacksLocked { $0.leaseSessionId == old.id }
-        }
-        cond.unlock()
-
-        for hb in cancelledHoldbacks {
-            hb.timer.cancel()
+            for k in Array(pendingCrossSourceCandidates.keys) where pendingCrossSourceCandidates[k]?.leaseSessionId == old.id {
+                pendingCrossSourceCandidates.removeValue(forKey: k)
+            }
         }
 
-        logAsync([
-            "event": "lease_opened",
-            "client": openReq.client,
-            "conn_id": openReq.connId,
-            "epoch": openReq.epoch,
-            "session_id": sessionId,
-            "window_count": openReq.windowCount,
-            "policy_mode": openReq.policy.mode.rawValue,
-            "muted": openReq.policy.muted,
-            "superseded_prev": existing != nil,
-        ])
-
+        // P1-01: Enqueue async initialization inside `cond` (zero wait) so controlQueue order matches ownership order.
         controlQueue.async { [weak self] in
             guard let self = self else {
-                Darwin.close(fd)
+                session.closeNow()
                 return
             }
 
-            // Configure and register the new session first, then enqueue lease_ack before touching old session.
             self.controlSessions[session.id] = session
             session.onFrame = { [weak self] s, line in
                 self?.handleControlFrame(session: s, raw: line)
@@ -1918,28 +2174,64 @@ final class VoiceNotifyDaemon {
             }
             session.onFullyClosed = { [weak self] s in
                 self?.controlSessions.removeValue(forKey: s.id)
+                self?.logAsync([
+                    "event": "control_session_closed",
+                    "client": s.client,
+                    "conn_id": s.connId,
+                    "epoch": s.epoch,
+                    "session_id": s.id,
+                    "dropped_mirror_frames": s.droppedMirrorFrames,
+                    "write_would_block_count": s.writeWouldBlockCount,
+                    "partial_write_count": s.partialWriteCount,
+                ])
             }
 
-            let v = checkRoute(requireHeadphones: self.requireHeadphones)
-            let ms = self.manifestStatusSnapshot()
+            // Re-verify ownership before preparing/sending lease_ack (handles rapid concurrent supersedure).
+            self.cond.lock()
+            let isStillCurrent = self.running && self.activeLeases[session.client]?.sessionId == session.id
+            let daemonRunning = self.running
+            self.cond.unlock()
+
+            if !isStillCurrent {
+                if daemonRunning, let supData = encodeJSONLine(["op": "lease_superseded", "conn_id": session.connId]) {
+                    _ = session.prepareAndStart(
+                        initialAck: supData,
+                        closeAfterAck: true,
+                        initialLeftover: Data(),
+                        ttlSec: self.leaseTTLSec
+                    )
+                } else {
+                    session.closeNow()
+                }
+                return
+            }
+
+            // P1-03: Read immutable in-memory snapshot without blocking controlQueue on CoreAudio or disk I/O.
+            let snap = self.readCachedRoutePoolSnapshot()
             let ackObj: [String: Any] = [
                 "op": "lease_ack",
                 "status": "ok",
                 "protocol": bridgeProtocolVersion,
                 "conn_id": session.connId,
                 "epoch": session.epoch,
-                "route": self.routeSnapshotDict(v),
-                "tern_pools_ready": ms.ternReady,
-                "tern_pools_available": ms.ternAvailable,
-                "clips": ms.clips,
-                "pools": ms.pools,
+                "route": snap.route,
+                "tern_pools_ready": snap.ternReady,
+                "tern_pools_available": snap.ternAvailable,
+                "clips": snap.clips,
+                "pools": snap.pools,
             ]
-            if let ackData = encodeJSONLine(ackObj) {
-                session.enqueueControl(ackData)
-            }
+            let ackData = encodeJSONLine(ackObj)
 
-            // Start new session (drains leftover bytes before enabling DispatchSourceRead).
-            session.start(initialLeftover: leftover, ttlSec: self.leaseTTLSec)
+            // P0-01: Prepare O_NONBLOCK + DispatchSources + cancel handlers BEFORE enqueuing lease_ack & consuming leftover.
+            _ = session.prepareAndStart(
+                initialAck: ackData,
+                closeAfterAck: false,
+                initialLeftover: leftover,
+                ttlSec: self.leaseTTLSec
+            )
+
+            // Keep cached snapshot fresh asynchronously off controlQueue.
+            self.scheduleAsyncRouteRefresh(sessionId: nil, client: nil, reply: .none)
 
             // Best-effort non-blocking supersede notification & cancel/close of old session without blocking new lease_ack.
             if let old = existing {
@@ -1958,6 +2250,23 @@ final class VoiceNotifyDaemon {
                 }
             }
         }
+        cond.unlock()
+
+        for hb in cancelledHoldbacks {
+            hb.timer.cancel()
+        }
+
+        logAsync([
+            "event": "lease_opened",
+            "client": openReq.client,
+            "conn_id": openReq.connId,
+            "epoch": openReq.epoch,
+            "session_id": sessionId,
+            "window_count": openReq.windowCount,
+            "policy_mode": openReq.policy.mode.rawValue,
+            "muted": openReq.policy.muted,
+            "superseded_prev": existing != nil,
+        ])
         return true
     }
 
@@ -1980,9 +2289,13 @@ final class VoiceNotifyDaemon {
                 activeSessionsByClient.removeValue(forKey: session.client)
             }
             cancelledHoldbacks = extractHoldbacksLocked { $0.leaseSessionId == session.id }
+            for k in Array(pendingCrossSourceCandidates.keys) where pendingCrossSourceCandidates[k]?.leaseSessionId == session.id {
+                pendingCrossSourceCandidates.removeValue(forKey: k)
+            }
             if activeLeases.isEmpty {
                 hookBackedInstances.removeAll()
                 crossSourceRecent.removeAll()
+                pendingCrossSourceCandidates.removeAll()
             }
         }
         cond.unlock()
@@ -2009,6 +2322,7 @@ final class VoiceNotifyDaemon {
         pendingHoldbacks.removeAll()
         hookBackedInstances.removeAll()
         crossSourceRecent.removeAll()
+        pendingCrossSourceCandidates.removeAll()
         cond.unlock()
         for hb in cancelledHoldbacks {
             hb.timer.cancel()
@@ -2034,18 +2348,10 @@ final class VoiceNotifyDaemon {
             return
         }
 
-        guard let op = json["op"] as? String else {
-            if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
-                session.enqueueControl(d, closeAfter: true)
-            } else {
-                session.closeNow()
-            }
-            revokeLeaseIfCurrent(session: session, reason: "protocol_error")
-            return
-        }
-
-        if hasSimFields(json) && !allowSimRoute {
-            logAsync(["action": "sim_route_rejected", "op": op, "conn_id": session.connId])
+        // P0-03: Uniform sim_* prefix gate before entering ANY business branch.
+        switch inspectSimFields(json, allowSimRoute: allowSimRoute) {
+        case .disabled:
+            logAsync(["action": "sim_route_rejected", "op": "\(json["op"] ?? "")", "conn_id": session.connId])
             var errObj: [String: Any] = ["op": "error", "status": "sim_route_disabled", "reason": "sim_route_disabled"]
             if let eid = json["event_id"] as? String, !eid.isEmpty {
                 errObj["event_id"] = eid
@@ -2053,6 +2359,28 @@ final class VoiceNotifyDaemon {
             if let d = encodeJSONLine(errObj) {
                 session.enqueueControl(d)
             }
+            return
+        case .badField:
+            logAsync(["action": "bad_sim_field", "op": "\(json["op"] ?? "")", "conn_id": session.connId])
+            var errObj: [String: Any] = ["op": "error", "status": "bad_sim_field", "reason": "bad_sim_field"]
+            if let eid = json["event_id"] as? String, !eid.isEmpty {
+                errObj["event_id"] = eid
+            }
+            if let d = encodeJSONLine(errObj) {
+                session.enqueueControl(d)
+            }
+            return
+        case .none, .allowed:
+            break
+        }
+
+        guard let op = json["op"] as? String else {
+            if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
+                session.enqueueControl(d, closeAfter: true)
+            } else {
+                session.closeNow()
+            }
+            revokeLeaseIfCurrent(session: session, reason: "protocol_error")
             return
         }
 
@@ -2137,39 +2465,30 @@ final class VoiceNotifyDaemon {
             cond.unlock()
 
             session.resetTTL(leaseTTLSec)
-            let v = checkRoute(requireHeadphones: requireHeadphones)
-            let ms = manifestStatusSnapshot()
-            let ackObj: [String: Any] = [
-                "op": "heartbeat_ack",
-                "status": "ok",
-                "route": routeSnapshotDict(v),
-                "tern_pools_ready": ms.ternReady,
-                "tern_pools_available": ms.ternAvailable,
-            ]
-            if let d = encodeJSONLine(ackObj) {
-                session.enqueueControl(d)
-            }
+            // P1-03: Refresh route & manifest asynchronously off controlQueue, then reply if session still current.
+            scheduleAsyncRouteRefresh(sessionId: session.id, client: session.client, reply: .heartbeatAck)
 
         case "ping_route":
-            let v = checkRoute(requireHeadphones: requireHeadphones)
-            let ms = manifestStatusSnapshot()
-            let obj: [String: Any] = [
-                "op": "route_state",
-                "route": routeSnapshotDict(v),
-                "tern_pools_ready": ms.ternReady,
-                "tern_pools_available": ms.ternAvailable,
-                "clips": ms.clips,
-                "pools": ms.pools,
-            ]
-            if let d = encodeJSONLine(obj) {
-                session.enqueueControl(d)
-            }
+            let reqId = (json["req_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            // P1-03 & P1-14: Offload CoreAudio + disk I/O to routeRefreshQueue and echo optional req_id.
+            scheduleAsyncRouteRefresh(sessionId: session.id, client: session.client, reply: .routeState(reqId: reqId))
 
         case "pane_lifecycle":
             handlePaneLifecycle(session: session, json: json)
 
         case "emit":
-            _ = enqueueFromJSON(json, defaultSource: "tern_native", controlSession: session)
+            let (status, eventId) = enqueueFromJSON(json, controlSession: session)
+            if status == "bad_source" || status == "bad_sim_field" || status == "sim_route_disabled" {
+                let errObj: [String: Any] = [
+                    "op": "error",
+                    "status": status,
+                    "reason": status,
+                    "event_id": eventId,
+                ]
+                if let d = encodeJSONLine(errObj) {
+                    session.enqueueControl(d)
+                }
+            }
 
         case "lease_open":
             if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
@@ -2186,6 +2505,10 @@ final class VoiceNotifyDaemon {
     }
 
     private func broadcastMirrorEvent(
+        ternGoverned: Bool,
+        leaseClient: String?,
+        leaseSessionId: UInt64?,
+        leaseEpoch: Int?,
         eventId: String,
         source: String,
         agent: String,
@@ -2198,11 +2521,15 @@ final class VoiceNotifyDaemon {
         commandName: String? = nil,
         tookMs: Int? = nil,
         exitStatus: Int? = nil,
-        dedupTool: String? = nil,
-        text: String? = nil
+        dedupTool: String? = nil
     ) {
-        // Fast check under cond to skip work when no control leases exist.
-        guard hasActiveLease() else { return }
+        // P1-08: Only mirror Tern-governed events bound to a specific active lease; never leak external Hooks or raw text.
+        guard ternGoverned,
+              let targetClient = leaseClient,
+              let targetSessionId = leaseSessionId,
+              let targetEpoch = leaseEpoch else {
+            return
+        }
         let tsMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
         let obs = nativeObserved ?? (source == "tern_native")
         let notifClass = nativeNotificationClass ?? (obs ? defaultNativeNotificationClass(for: event) : "none")
@@ -2223,13 +2550,15 @@ final class VoiceNotifyDaemon {
         if let tm = tookMs { obj["took_ms"] = tm }
         if let es = exitStatus { obj["exit_status"] = es }
         if let dt = dedupTool { obj["dedup_tool"] = dt }
-        if let tx = text { obj["text"] = tx }
 
         controlQueue.async { [weak self] in
-            guard let self = self, !self.controlSessions.isEmpty, let frame = encodeJSONLine(obj) else { return }
-            for session in self.controlSessions.values {
-                session.enqueueMirror(frame)
-            }
+            guard let self = self, let frame = encodeJSONLine(obj) else { return }
+            self.cond.lock()
+            let active = self.activeLeases[targetClient]
+            let matched = (active?.sessionId == targetSessionId && active?.epoch == targetEpoch)
+            self.cond.unlock()
+            guard matched, let session = self.controlSessions[targetSessionId] else { return }
+            session.enqueueMirror(frame)
         }
     }
 
@@ -2328,10 +2657,21 @@ final class VoiceNotifyDaemon {
         }
     }
 
+    private func prunePendingCandidatesLocked(now: TimeInterval) {
+        guard pendingCrossSourceCandidates.count >= maxPendingCrossSourceCandidates else { return }
+        let cutoff = now - crossSourceDedupWindowSec
+        pendingCrossSourceCandidates = pendingCrossSourceCandidates.filter { $0.value.recordedAt >= cutoff }
+        if pendingCrossSourceCandidates.count >= maxPendingCrossSourceCandidates {
+            let overflow = pendingCrossSourceCandidates.count - maxPendingCrossSourceCandidates + 1
+            for (k, _) in pendingCrossSourceCandidates.sorted(by: { $0.value.recordedAt < $1.value.recordedAt }).prefix(overflow) {
+                pendingCrossSourceCandidates.removeValue(forKey: k)
+            }
+        }
+    }
+
     private func handlePaneLifecycle(session: LeaseSession, json: [String: Any]) {
         let pane = normalizeTernPane(json["tern_pane"])
         let kind = (json["kind"] as? String) ?? ""
-        let providedGen = exactInt(json["execution_generation"])
 
         var cancelledHoldbacks: [PendingHoldback] = []
         var newGen: Int? = nil
@@ -2339,8 +2679,8 @@ final class VoiceNotifyDaemon {
         if let p = pane, validPaneLifecycleKinds.contains(kind) {
             cond.lock()
             if activeLeases[session.client]?.sessionId == session.id {
-                let prevGen = paneGenerations[p] ?? 0
-                let nextGen = max(prevGen + 1, providedGen ?? 0)
+                // P0-02: Daemon is the sole authority for pane execution_generation (unconditional +1).
+                let nextGen = (paneGenerations[p] ?? 0) + 1
                 paneGenerations[p] = nextGen
                 newGen = nextGen
 
@@ -2349,6 +2689,9 @@ final class VoiceNotifyDaemon {
                 }
                 for k in Array(crossSourceRecent.keys) where k.ternPane == p && k.generation < nextGen {
                     crossSourceRecent.removeValue(forKey: k)
+                }
+                for k in Array(pendingCrossSourceCandidates.keys) where k.ternPane == p && k.generation < nextGen {
+                    pendingCrossSourceCandidates.removeValue(forKey: k)
                 }
                 cancelledHoldbacks = extractHoldbacksLocked { $0.ternPane == p && $0.generation < nextGen }
                 prunePaneGenerationsLocked()
@@ -2367,6 +2710,10 @@ final class VoiceNotifyDaemon {
                 "kind": kind,
             ])
             broadcastMirrorEvent(
+                ternGoverned: true,
+                leaseClient: hb.leaseClient,
+                leaseSessionId: hb.leaseSessionId,
+                leaseEpoch: hb.leaseEpoch,
                 eventId: hb.eventId,
                 source: hb.source,
                 agent: hb.agent,
@@ -2379,8 +2726,7 @@ final class VoiceNotifyDaemon {
                 commandName: hb.commandName,
                 tookMs: hb.tookMs,
                 exitStatus: hb.exitStatus,
-                dedupTool: hb.dedupTool,
-                text: hb.text
+                dedupTool: hb.dedupTool
             )
         }
 
@@ -2391,7 +2737,7 @@ final class VoiceNotifyDaemon {
             "kind": kind,
         ]
         if let p = pane { logObj["tern_pane"] = p }
-        if let g = newGen ?? providedGen { logObj["execution_generation"] = g }
+        if let g = newGen { logObj["execution_generation"] = g }
         logAsync(logObj)
     }
 
@@ -2412,6 +2758,8 @@ final class VoiceNotifyDaemon {
         session: String,
         ternPane: String?,
         ternGoverned: Bool,
+        leaseClient: String?,
+        leaseSessionId: UInt64?,
         leaseEpoch: Int?,
         crossSourceKey: CrossSourceKey?,
         nativeObserved: Bool,
@@ -2457,6 +2805,8 @@ final class VoiceNotifyDaemon {
             session: session,
             ternPane: ternPane,
             ternGoverned: ternGoverned,
+            leaseClient: leaseClient,
+            leaseSessionId: leaseSessionId,
             leaseEpoch: leaseEpoch,
             crossSourceKey: crossSourceKey,
             nativeObserved: nativeObserved,
@@ -2489,8 +2839,13 @@ final class VoiceNotifyDaemon {
                     for key in [victim.dedupKey, victim.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == victim.enqueuedAt {
                         recentKeys.removeValue(forKey: key)
                     }
-                    if let vcs = victim.crossSourceKey, crossSourceRecent[vcs]?.eventId == victim.eventId {
-                        crossSourceRecent.removeValue(forKey: vcs)
+                    if let vcs = victim.crossSourceKey {
+                        if crossSourceRecent[vcs]?.eventId == victim.eventId {
+                            crossSourceRecent.removeValue(forKey: vcs)
+                        }
+                        if pendingCrossSourceCandidates[vcs]?.blockingEventId == victim.eventId {
+                            pendingCrossSourceCandidates.removeValue(forKey: vcs)
+                        }
                     }
                     evictedVictim = victim
                     queue.append(item)
@@ -2509,7 +2864,12 @@ final class VoiceNotifyDaemon {
         }
         if let csKey = crossSourceKey {
             pruneCrossSourceRecentLocked(now: now)
-            crossSourceRecent[csKey] = CrossSourceEntry(eventId: item.eventId, source: item.source, recordedAt: now)
+            crossSourceRecent[csKey] = CrossSourceEntry(
+                eventId: item.eventId,
+                source: item.source,
+                recordedAt: now,
+                confirmed: false
+            )
         }
         cond.signal()
         return .enqueued(item: item, evicted: evictedVictim)
@@ -2517,6 +2877,10 @@ final class VoiceNotifyDaemon {
 
     private func emitCommitOutcome(
         _ outcome: EnqueueCommitOutcome,
+        ternGoverned: Bool,
+        leaseClient: String?,
+        leaseSessionId: UInt64?,
+        leaseEpoch: Int?,
         eventId: String,
         source: String,
         agent: String,
@@ -2528,13 +2892,16 @@ final class VoiceNotifyDaemon {
         commandName: String?,
         tookMs: Int?,
         exitStatus: Int?,
-        dedupTool: String?,
-        text: String?
+        dedupTool: String?
     ) -> String {
         switch outcome {
         case .dedupDropped:
             logAsync(["action": "dedup_dropped", "event_id": eventId, "agent": agent, "ev": event, "session": session])
             broadcastMirrorEvent(
+                ternGoverned: ternGoverned,
+                leaseClient: leaseClient,
+                leaseSessionId: leaseSessionId,
+                leaseEpoch: leaseEpoch,
                 eventId: eventId,
                 source: source,
                 agent: agent,
@@ -2547,8 +2914,7 @@ final class VoiceNotifyDaemon {
                 commandName: commandName,
                 tookMs: tookMs,
                 exitStatus: exitStatus,
-                dedupTool: dedupTool,
-                text: text
+                dedupTool: dedupTool
             )
             return "dedup_dropped"
 
@@ -2562,6 +2928,10 @@ final class VoiceNotifyDaemon {
                 "prio": prio,
             ])
             broadcastMirrorEvent(
+                ternGoverned: ternGoverned,
+                leaseClient: leaseClient,
+                leaseSessionId: leaseSessionId,
+                leaseEpoch: leaseEpoch,
                 eventId: eventId,
                 source: source,
                 agent: agent,
@@ -2574,8 +2944,7 @@ final class VoiceNotifyDaemon {
                 commandName: commandName,
                 tookMs: tookMs,
                 exitStatus: exitStatus,
-                dedupTool: dedupTool,
-                text: text
+                dedupTool: dedupTool
             )
             return "overflow_dropped"
 
@@ -2612,7 +2981,6 @@ final class VoiceNotifyDaemon {
         var pending: PendingHoldback? = nil
         var suppressed: (verdict: String, reason: String)? = nil
         var commitOutcome: EnqueueCommitOutcome? = nil
-        var dropSilently = false
 
         cond.lock()
         guard let hb = pendingHoldbacks.removeValue(forKey: holdbackId) else {
@@ -2625,7 +2993,6 @@ final class VoiceNotifyDaemon {
               let lease = activeLeases[hb.leaseClient],
               lease.sessionId == hb.leaseSessionId,
               lease.epoch == hb.leaseEpoch else {
-            dropSilently = true
             cond.unlock()
             return
         }
@@ -2682,6 +3049,8 @@ final class VoiceNotifyDaemon {
                         session: hb.session,
                         ternPane: hb.ternPane,
                         ternGoverned: true,
+                        leaseClient: lease.client,
+                        leaseSessionId: lease.sessionId,
                         leaseEpoch: lease.epoch,
                         crossSourceKey: csKey,
                         nativeObserved: hb.nativeObserved,
@@ -2704,7 +3073,7 @@ final class VoiceNotifyDaemon {
         }
         cond.unlock()
 
-        guard !dropSilently, let hb = pending else { return }
+        guard let hb = pending else { return }
 
         if let sup = suppressed {
             logAsync([
@@ -2718,6 +3087,10 @@ final class VoiceNotifyDaemon {
                 "reason": sup.reason,
             ])
             broadcastMirrorEvent(
+                ternGoverned: true,
+                leaseClient: hb.leaseClient,
+                leaseSessionId: hb.leaseSessionId,
+                leaseEpoch: hb.leaseEpoch,
                 eventId: hb.eventId,
                 source: hb.source,
                 agent: hb.agent,
@@ -2730,8 +3103,7 @@ final class VoiceNotifyDaemon {
                 commandName: hb.commandName,
                 tookMs: hb.tookMs,
                 exitStatus: hb.exitStatus,
-                dedupTool: hb.dedupTool,
-                text: hb.text
+                dedupTool: hb.dedupTool
             )
             return
         }
@@ -2739,6 +3111,10 @@ final class VoiceNotifyDaemon {
         if let outcome = commitOutcome {
             _ = emitCommitOutcome(
                 outcome,
+                ternGoverned: true,
+                leaseClient: hb.leaseClient,
+                leaseSessionId: hb.leaseSessionId,
+                leaseEpoch: hb.leaseEpoch,
                 eventId: hb.eventId,
                 source: hb.source,
                 agent: hb.agent,
@@ -2750,27 +3126,39 @@ final class VoiceNotifyDaemon {
                 commandName: hb.commandName,
                 tookMs: hb.tookMs,
                 exitStatus: hb.exitStatus,
-                dedupTool: hb.dedupTool,
-                text: hb.text
+                dedupTool: hb.dedupTool
             )
         }
     }
 
     private func enqueueFromJSON(
         _ json: [String: Any],
-        defaultSource: String,
         controlSession: LeaseSession? = nil
     ) -> (status: String, eventId: String) {
         let eventId = (json["event_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-        let source = (json["source"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultSource
-        let agent = ((json["agent"] as? String) ?? "claude").lowercased()
+
+        // P0-04: Short connections are unconditionally fixed to "hook"; only active control sessions may specify Tern sources.
+        let source: String
+        if controlSession == nil {
+            source = "hook"
+        } else if let rawSrc = json["source"] {
+            guard let s = rawSrc as? String, validControlEmitSources.contains(s) else {
+                logAsync(["action": "bad_source", "event_id": eventId, "raw_source": "\(rawSrc)"])
+                return ("bad_source", eventId)
+            }
+            source = s
+        } else {
+            source = "tern_native"
+        }
+
+        let defaultAgent = (source == "tern_command" || source == "tern_test") ? "tern" : "claude"
+        let agent = ((json["agent"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultAgent).lowercased()
         let event = ((json["event"] as? String) ?? "notification").lowercased()
         let session = (json["session"] as? String) ?? "default"
         let ternPane = normalizeTernPane(json["tern_pane"])
         let commandName = (json["command_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let tookMs = exactInt(json["took_ms"])
         let exitStatus = exactInt(json["exit_status"])
-        let providedGen = exactInt(json["execution_generation"])
         let simRoute = (json["sim_route"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let simRoutePost = (json["sim_route_post"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let requestedDryRun = (json["dry_run"] as? Bool) ?? false
@@ -2781,11 +3169,19 @@ final class VoiceNotifyDaemon {
             ?? tool.flatMap { $0.isEmpty ? nil : $0 }
         let isQuestion = event == "needs_input" && ((json["question"] as? Bool) ?? false)
 
-        let hasSim = hasSimFields(json)
-        if hasSim && !allowSimRoute {
+        // P0-03: Uniform sim_* check (key-presence based; test mode forces effectiveDryRun = true).
+        let simCheck = inspectSimFields(json, allowSimRoute: allowSimRoute)
+        switch simCheck {
+        case .disabled:
             logAsync(["action": "sim_route_rejected", "event_id": eventId, "agent": agent, "ev": event, "session": session])
             return ("sim_route_disabled", eventId)
+        case .badField:
+            logAsync(["action": "bad_sim_field", "event_id": eventId, "agent": agent, "ev": event, "session": session])
+            return ("bad_sim_field", eventId)
+        case .none, .allowed:
+            break
         }
+        let hasSim = (simCheck == .allowed)
         let eventSimFrontmost: SimFrontmostOverride = allowSimRoute ? parseSimFrontmost(json) : .none
         let effectiveDryRun = dryRunAll || requestedDryRun || hasSim
 
@@ -2802,6 +3198,10 @@ final class VoiceNotifyDaemon {
         var scheduledTimer: DispatchSourceTimer? = nil
         var suppressedResult: (verdict: String, reason: String)? = nil
         var commitOutcome: EnqueueCommitOutcome? = nil
+        var finalTernGoverned = false
+        var finalLeaseClient: String? = nil
+        var finalLeaseSessionId: UInt64? = nil
+        var finalLeaseEpoch: Int? = nil
 
         cond.lock()
         let lease: LeaseState?
@@ -2818,28 +3218,27 @@ final class VoiceNotifyDaemon {
 
         let isTernGovernedHook = (source == "hook" && lease != nil && ternPane != nil)
         let isTernNative = (source == "tern_native" && lease != nil)
+        finalTernGoverned = (lease != nil)
+            && (ternPane != nil || source == "tern_native" || source == "tern_command" || source == "tern_test")
+        if finalTernGoverned, let activeLease = lease {
+            finalLeaseClient = activeLease.client
+            finalLeaseSessionId = activeLease.sessionId
+            finalLeaseEpoch = activeLease.epoch
+        }
 
         if isTernNative, let pane = ternPane, let activeLease = lease {
-            // 1. Execution generation check
-            let curGen = paneGenerations[pane] ?? 0
-            if let pg = providedGen {
-                if pg < curGen {
-                    suppressedResult = ("suppressed_dual_source", "stale_generation")
-                } else if pg > curGen {
-                    paneGenerations[pane] = pg
-                }
-            }
+            // P0-02: Always use daemon's authoritative paneGenerations[pane] ?? 0 (never trust client-local generation).
             let effGen = paneGenerations[pane] ?? 0
 
-            // 2. Hook-Backed Pane check (error is exempt and still goes through 400 ms Holdback)
-            if suppressedResult == nil && semClass != "error" {
+            // 1. Hook-Backed Pane check (error is exempt and still goes through 400 ms Holdback)
+            if semClass != "error" {
                 let hk = HookInstanceKey(ternPane: pane, generation: effGen, agent: agent, semanticClass: semClass)
                 if let ts = hookBackedInstances[hk], now - ts < hookBackedTTLSec {
                     suppressedResult = ("suppressed_dual_source", "hook_backed_instance")
                 }
             }
 
-            // 3. Cross-source 3 s dedup strictly against distinct sources (i.e. "hook")
+            // 2. Cross-source 3 s dedup strictly against distinct sources (i.e. "hook")
             let csKey = CrossSourceKey(ternPane: pane, generation: effGen, semanticClass: semClass)
             if suppressedResult == nil,
                let existing = crossSourceRecent[csKey],
@@ -2848,7 +3247,7 @@ final class VoiceNotifyDaemon {
                 suppressedResult = ("suppressed_dual_source", "cross_source_dedup")
             }
 
-            // 4. Schedule Dual-Source Holdback (default 400 ms)
+            // 3. Schedule Dual-Source Holdback (default 400 ms)
             if suppressedResult == nil {
                 if pendingHoldbacks.count >= maxPendingHoldbacks {
                     if let oldest = pendingHoldbacks.values.min(by: { $0.createdAt < $1.createdAt }) {
@@ -2902,6 +3301,22 @@ final class VoiceNotifyDaemon {
             // Hook (legacy or Tern-governed), tern_command, tern_test, or pane-less tern_native
             var csKeyForCommit: CrossSourceKey? = nil
 
+            let effectiveFrontmost: String?
+            let usedLeaseSim: Bool
+            switch eventSimFrontmost {
+            case .set(let v):
+                effectiveFrontmost = v
+                usedLeaseSim = false
+            case .none:
+                if let l = lease, case .set(let v) = l.simFrontmost {
+                    effectiveFrontmost = v
+                    usedLeaseSim = true
+                } else {
+                    effectiveFrontmost = liveFrontmost
+                    usedLeaseSim = false
+                }
+            }
+
             if isTernGovernedHook, let pane = ternPane {
                 let curGen = paneGenerations[pane] ?? 0
                 let hk = HookInstanceKey(ternPane: pane, generation: curGen, agent: agent, semanticClass: semClass)
@@ -2909,12 +3324,11 @@ final class VoiceNotifyDaemon {
                 hookBackedInstances[hk] = now
 
                 // Cancel ONLY matching pending native holdbacks for same (tern_pane, curGen, semClass).
-                // `error` is its own semanticClass and is NEVER cancelled by `attention` or `complete`.
+                // `error` has its own semanticClass ("error") so it is never cancelled by `attention` or `complete`.
                 let matched = extractHoldbacksLocked { hb in
                     hb.ternPane == pane
                         && hb.generation == curGen
                         && hb.semanticClass == semClass
-                        && (hb.semanticClass != "error" || semClass == "error")
                 }
                 for hb in matched {
                     cancelledHoldbacks.append(hb)
@@ -2931,6 +3345,40 @@ final class VoiceNotifyDaemon {
                 if let existing = crossSourceRecent[csKey],
                    existing.source != source,
                    now - existing.recordedAt < crossSourceDedupWindowSec {
+                    // P1-06: If the blocking cross-source event has not yet confirmed a safe clip in workerLoop,
+                    // save one bounded fallback candidate so a subsequent `no_safe_clip` automatically replays this Hook.
+                    if !existing.confirmed, let activeLease = lease {
+                        prunePendingCandidatesLocked(now: now)
+                        pendingCrossSourceCandidates[csKey] = PendingCrossSourceCandidate(
+                            blockingEventId: existing.eventId,
+                            leaseClient: activeLease.client,
+                            leaseSessionId: activeLease.sessionId,
+                            leaseEpoch: activeLease.epoch,
+                            eventId: eventId,
+                            source: source,
+                            agent: agent,
+                            event: event,
+                            session: session,
+                            ternPane: pane,
+                            generation: curGen,
+                            crossSourceKey: csKey,
+                            nativeObserved: nativeObserved,
+                            nativeNotificationClass: nativeNotifClass,
+                            commandName: commandName,
+                            tookMs: tookMs,
+                            exitStatus: exitStatus,
+                            project: project,
+                            tool: tool,
+                            dedupTool: dedupTool,
+                            text: text,
+                            isQuestion: isQuestion,
+                            simulatedRoute: simRoute,
+                            simulatedRoutePost: simRoutePost,
+                            effectiveFrontmost: effectiveFrontmost,
+                            dryRun: effectiveDryRun || usedLeaseSim,
+                            recordedAt: now
+                        )
+                    }
                     suppressedResult = ("suppressed_dual_source", "cross_source_dedup")
                 } else {
                     csKeyForCommit = csKey
@@ -2938,22 +3386,6 @@ final class VoiceNotifyDaemon {
             }
 
             if suppressedResult == nil {
-                let effectiveFrontmost: String?
-                let usedLeaseSim: Bool
-                switch eventSimFrontmost {
-                case .set(let v):
-                    effectiveFrontmost = v
-                    usedLeaseSim = false
-                case .none:
-                    if let l = lease, case .set(let v) = l.simFrontmost {
-                        effectiveFrontmost = v
-                        usedLeaseSim = true
-                    } else {
-                        effectiveFrontmost = liveFrontmost
-                        usedLeaseSim = false
-                    }
-                }
-
                 let polDecision = evaluateSpeakPolicyLocked(
                     lease: lease,
                     source: source,
@@ -2965,8 +3397,6 @@ final class VoiceNotifyDaemon {
                 case .suppress(let v, let r):
                     suppressedResult = (v, r)
                 case .allow:
-                    let isTernGoverned = (lease != nil)
-                        && (ternPane != nil || source == "tern_native" || source == "tern_command" || source == "tern_test")
                     commitOutcome = commitQueueAndDedupLocked(
                         eventId: eventId,
                         source: source,
@@ -2974,8 +3404,10 @@ final class VoiceNotifyDaemon {
                         event: event,
                         session: session,
                         ternPane: ternPane,
-                        ternGoverned: isTernGoverned,
-                        leaseEpoch: lease?.epoch,
+                        ternGoverned: finalTernGoverned,
+                        leaseClient: finalLeaseClient,
+                        leaseSessionId: finalLeaseSessionId,
+                        leaseEpoch: finalLeaseEpoch,
                         crossSourceKey: csKeyForCommit,
                         nativeObserved: nativeObserved,
                         nativeNotificationClass: nativeNotifClass,
@@ -3012,6 +3444,10 @@ final class VoiceNotifyDaemon {
                 "cancelled_by": eventId,
             ])
             broadcastMirrorEvent(
+                ternGoverned: true,
+                leaseClient: hb.leaseClient,
+                leaseSessionId: hb.leaseSessionId,
+                leaseEpoch: hb.leaseEpoch,
                 eventId: hb.eventId,
                 source: hb.source,
                 agent: hb.agent,
@@ -3024,8 +3460,7 @@ final class VoiceNotifyDaemon {
                 commandName: hb.commandName,
                 tookMs: hb.tookMs,
                 exitStatus: hb.exitStatus,
-                dedupTool: hb.dedupTool,
-                text: hb.text
+                dedupTool: hb.dedupTool
             )
         }
 
@@ -3057,6 +3492,10 @@ final class VoiceNotifyDaemon {
             if let p = ternPane { logObj["tern_pane"] = p }
             logAsync(logObj)
             broadcastMirrorEvent(
+                ternGoverned: finalTernGoverned,
+                leaseClient: finalLeaseClient,
+                leaseSessionId: finalLeaseSessionId,
+                leaseEpoch: finalLeaseEpoch,
                 eventId: eventId,
                 source: source,
                 agent: agent,
@@ -3069,8 +3508,7 @@ final class VoiceNotifyDaemon {
                 commandName: commandName,
                 tookMs: tookMs,
                 exitStatus: exitStatus,
-                dedupTool: dedupTool,
-                text: text
+                dedupTool: dedupTool
             )
             return (sup.verdict, eventId)
         }
@@ -3078,6 +3516,10 @@ final class VoiceNotifyDaemon {
         if let outcome = commitOutcome {
             let status = emitCommitOutcome(
                 outcome,
+                ternGoverned: finalTernGoverned,
+                leaseClient: finalLeaseClient,
+                leaseSessionId: finalLeaseSessionId,
+                leaseEpoch: finalLeaseEpoch,
                 eventId: eventId,
                 source: source,
                 agent: agent,
@@ -3089,8 +3531,7 @@ final class VoiceNotifyDaemon {
                 commandName: commandName,
                 tookMs: tookMs,
                 exitStatus: exitStatus,
-                dedupTool: dedupTool,
-                text: text
+                dedupTool: dedupTool
             )
             return (status, eventId)
         }
@@ -3103,6 +3544,19 @@ final class VoiceNotifyDaemon {
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return "{\"status\":\"bad_json\"}\n"
         }
+
+        // P0-03: Uniform sim_* gate BEFORE ping, op, or any other business branch!
+        switch inspectSimFields(json, allowSimRoute: allowSimRoute) {
+        case .disabled:
+            logAsync(["action": "sim_route_rejected", "event": "\(json["event"] ?? "")"])
+            return "{\"status\":\"sim_route_disabled\"}\n"
+        case .badField:
+            logAsync(["action": "bad_sim_field", "event": "\(json["event"] ?? "")"])
+            return "{\"status\":\"bad_sim_field\"}\n"
+        case .none, .allowed:
+            break
+        }
+
         if let opVal = json["op"] {
             if let op = opVal as? String, knownControlOps.contains(op) {
                 return "{\"status\":\"protocol_error\"}\n"
@@ -3112,8 +3566,7 @@ final class VoiceNotifyDaemon {
         let event = ((json["event"] as? String) ?? "notification").lowercased()
 
         if event == "ping" {
-            let v = checkRoute(requireHeadphones: requireHeadphones)
-            let ms = manifestStatusSnapshot()
+            let (v, snap) = refreshRouteAndPoolSnapshotSync()
             let resp: [String: Any] = [
                 "status": "ok",
                 "output": v.output.name,
@@ -3122,23 +3575,23 @@ final class VoiceNotifyDaemon {
                 "reason": v.reason,
                 "mic_busy": v.input.micState.isBusy,
                 "mic_state": v.input.micState.label,
-                "clips": ms.clips,
-                "pools": ms.pools,
+                "clips": snap.clips,
+                "pools": snap.pools,
                 "tts_sock_present": useTTS && access(ttsSockPath, F_OK) == 0,
                 "allow_sim_route": allowSimRoute,
                 "require_headphones": requireHeadphones,
                 "bridge_protocol": bridgeProtocolVersion,
                 "lease_active": hasActiveLease(),
-                "tern_pools_ready": ms.ternReady,
-                "tern_pools_available": ms.ternAvailable,
+                "tern_pools_ready": snap.ternReady,
+                "tern_pools_available": snap.ternAvailable,
             ]
             let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
             return out + "\n"
         }
 
-        let (status, eventId) = enqueueFromJSON(json, defaultSource: "hook")
-        if status == "sim_route_disabled" {
-            return "{\"status\":\"sim_route_disabled\"}\n"
+        let (status, eventId) = enqueueFromJSON(json, controlSession: nil)
+        if status == "sim_route_disabled" || status == "bad_sim_field" {
+            return "{\"status\":\"\(status)\"}\n"
         }
         if let data = encodeJSONLine(["status": status, "event_id": eventId]),
            let str = String(data: data, encoding: .utf8) {
@@ -3159,19 +3612,139 @@ final class VoiceNotifyDaemon {
         for key in [item.dedupKey, item.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == item.enqueuedAt {
             recentKeys.removeValue(forKey: key)
         }
-        if let csKey = item.crossSourceKey, crossSourceRecent[csKey]?.eventId == item.eventId {
-            crossSourceRecent.removeValue(forKey: csKey)
+        if let csKey = item.crossSourceKey {
+            if crossSourceRecent[csKey]?.eventId == item.eventId {
+                crossSourceRecent.removeValue(forKey: csKey)
+            }
+            if pendingCrossSourceCandidates[csKey]?.blockingEventId == item.eventId {
+                pendingCrossSourceCandidates.removeValue(forKey: csKey)
+            }
         }
         cond.unlock()
     }
 
-    private func rollbackCrossSourceKey(for item: QueuedEvent) {
+    private func confirmCrossSourceEntry(for item: QueuedEvent) {
         guard let csKey = item.crossSourceKey else { return }
+        cond.lock()
+        if var entry = crossSourceRecent[csKey], entry.eventId == item.eventId {
+            entry.confirmed = true
+            crossSourceRecent[csKey] = entry
+        }
+        if pendingCrossSourceCandidates[csKey]?.blockingEventId == item.eventId {
+            pendingCrossSourceCandidates.removeValue(forKey: csKey)
+        }
+        cond.unlock()
+    }
+
+    /// P1-06: On `no_safe_clip`, roll back `crossSourceRecent` and automatically re-enqueue any compatible
+    /// pending Hook candidate suppressed while this event was awaiting clip resolution.
+    private func rollbackCrossSourceAndRequeueCandidate(for item: QueuedEvent) {
+        guard let csKey = item.crossSourceKey else { return }
+        let now = monotonicNow()
+        var replayedCandidate: PendingCrossSourceCandidate? = nil
+        var replayedOutcome: EnqueueCommitOutcome? = nil
+
         cond.lock()
         if crossSourceRecent[csKey]?.eventId == item.eventId {
             crossSourceRecent.removeValue(forKey: csKey)
         }
+        if let cand = pendingCrossSourceCandidates[csKey], cand.blockingEventId == item.eventId {
+            pendingCrossSourceCandidates.removeValue(forKey: csKey)
+            if running,
+               now - cand.recordedAt < crossSourceDedupWindowSec,
+               let lease = activeLeases[cand.leaseClient],
+               lease.sessionId == cand.leaseSessionId,
+               lease.epoch == cand.leaseEpoch,
+               (paneGenerations[cand.ternPane] ?? 0) == cand.generation,
+               crossSourceRecent[csKey] == nil {
+                let pol = evaluateSpeakPolicyLocked(
+                    lease: lease,
+                    source: cand.source,
+                    event: cand.event,
+                    ternPane: cand.ternPane,
+                    frontmostBundleId: cand.effectiveFrontmost
+                )
+                if case .allow = pol {
+                    replayedCandidate = cand
+                    replayedOutcome = commitQueueAndDedupLocked(
+                        eventId: cand.eventId,
+                        source: cand.source,
+                        agent: cand.agent,
+                        event: cand.event,
+                        session: cand.session,
+                        ternPane: cand.ternPane,
+                        ternGoverned: true,
+                        leaseClient: lease.client,
+                        leaseSessionId: lease.sessionId,
+                        leaseEpoch: lease.epoch,
+                        crossSourceKey: csKey,
+                        nativeObserved: cand.nativeObserved,
+                        nativeNotificationClass: cand.nativeNotificationClass,
+                        commandName: cand.commandName,
+                        tookMs: cand.tookMs,
+                        exitStatus: cand.exitStatus,
+                        project: cand.project,
+                        tool: cand.tool,
+                        dedupTool: cand.dedupTool,
+                        text: cand.text,
+                        isQuestion: cand.isQuestion,
+                        simulatedRoute: cand.simulatedRoute,
+                        simulatedRoutePost: cand.simulatedRoutePost,
+                        dryRun: cand.dryRun,
+                        now: now
+                    )
+                }
+            }
+        }
         cond.unlock()
+
+        if let cand = replayedCandidate, let outcome = replayedOutcome {
+            logAsync([
+                "action": "cross_source_candidate_requeued",
+                "event_id": cand.eventId,
+                "replaced_event_id": item.eventId,
+                "agent": cand.agent,
+                "ev": cand.event,
+                "tern_pane": cand.ternPane,
+            ])
+            _ = emitCommitOutcome(
+                outcome,
+                ternGoverned: true,
+                leaseClient: cand.leaseClient,
+                leaseSessionId: cand.leaseSessionId,
+                leaseEpoch: cand.leaseEpoch,
+                eventId: cand.eventId,
+                source: cand.source,
+                agent: cand.agent,
+                event: cand.event,
+                session: cand.session,
+                ternPane: cand.ternPane,
+                nativeObserved: cand.nativeObserved,
+                nativeNotificationClass: cand.nativeNotificationClass,
+                commandName: cand.commandName,
+                tookMs: cand.tookMs,
+                exitStatus: cand.exitStatus,
+                dedupTool: cand.dedupTool
+            )
+        }
+    }
+
+    private func handlePlayInterruptedRoute(item: QueuedEvent, verdict v: RouteVerdict) {
+        log([
+            "action": "play_interrupted_route",
+            "event_id": item.eventId,
+            "agent": item.agent,
+            "ev": item.event,
+            "session": item.session,
+            "reason": v.reason,
+            "dev": v.output.name,
+        ])
+        // P1-05: Roll back dedup & cross-source keys on mid-playback route interruption.
+        rollbackDedupKeys(for: item)
+        emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(v.reason), reason: v.reason)
+        // P1-14: Push updated route_state asynchronously to active leases on mid-playback route change.
+        let snap = updateCachedRoute(v)
+        broadcastRouteStateToActiveLeases(snap: snap)
     }
 
     private func popHighestPriority() -> QueuedEvent? {
@@ -3290,16 +3863,7 @@ final class VoiceNotifyDaemon {
                 let v = checkRoute(requireHeadphones: requireHeadphones)
                 if !v.allowed {
                     player.stop()
-                    log([
-                        "action": "play_interrupted_route",
-                        "event_id": item.eventId,
-                        "agent": item.agent,
-                        "ev": item.event,
-                        "session": item.session,
-                        "reason": v.reason,
-                        "dev": v.output.name,
-                    ])
-                    emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(v.reason), reason: v.reason)
+                    handlePlayInterruptedRoute(item: item, verdict: v)
                     return
                 }
                 nextRouteCheck = now + 0.06
@@ -3374,6 +3938,10 @@ final class VoiceNotifyDaemon {
 
     private func emitMirrorForItem(_ item: QueuedEvent, verdict: String, reason: String) {
         broadcastMirrorEvent(
+            ternGoverned: item.ternGoverned,
+            leaseClient: item.leaseClient,
+            leaseSessionId: item.leaseSessionId,
+            leaseEpoch: item.leaseEpoch,
             eventId: item.eventId,
             source: item.source,
             agent: item.agent,
@@ -3386,8 +3954,7 @@ final class VoiceNotifyDaemon {
             commandName: item.commandName,
             tookMs: item.tookMs,
             exitStatus: item.exitStatus,
-            dedupTool: item.dedupTool,
-            text: item.text
+            dedupTool: item.dedupTool
         )
     }
 
@@ -3395,6 +3962,7 @@ final class VoiceNotifyDaemon {
         while let item = popHighestPriority() {
             let age = monotonicNow() - item.enqueuedAt
             if age > ttlSec {
+                rollbackDedupKeys(for: item)
                 log(["action": "ttl_dropped", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(age * 100) / 100])
                 emitMirrorForItem(item, verdict: "ttl_dropped", reason: "ttl_expired")
                 continue
@@ -3421,7 +3989,7 @@ final class VoiceNotifyDaemon {
             let hasStopProject = item.event == "stop" && !(item.project ?? "").isEmpty
             let hasPermTool = (item.event == "permission_prompt" || item.event == "permission_request") && !(item.tool ?? "").isEmpty
             let hasDynamicContext = hasCustomText || hasStopProject || hasPermTool
-            if !hasDynamicContext, let exactClip = resolveExactClip(agent: item.agent, event: item.event), exactClip.f0_med_hz >= minF0Hz {
+            if !hasDynamicContext, let exactClip = resolveExactClip(agent: item.agent, event: item.event, allowTernNamespace: item.ternGoverned), exactClip.f0_med_hz >= minF0Hz {
                 wavPath = exactClip.wav
                 voiceName = exactClip.voice
                 f0Med = exactClip.f0_med_hz
@@ -3442,11 +4010,14 @@ final class VoiceNotifyDaemon {
             }
 
             guard let finalWav = wavPath, f0Med >= minF0Hz else {
-                rollbackCrossSourceKey(for: item)
                 log(["action": "no_safe_clip", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session])
                 emitMirrorForItem(item, verdict: "no_safe_clip", reason: "no_safe_clip")
+                rollbackCrossSourceAndRequeueCandidate(for: item)
                 continue
             }
+
+            // Safe clip resolved: confirm cross-source entry and discard any pending fallback candidate.
+            confirmCrossSourceEntry(for: item)
 
             // Re-check TTL after synthesis/fallback before playing stale notifications.
             let postAge = monotonicNow() - item.enqueuedAt
@@ -3587,6 +4158,135 @@ final class VoiceNotifyDaemon {
         lockFD = fd
     }
 
+    func runSelfTestPlayInterruptedRoute() -> Int32 {
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+            fputs("[FAIL] self-test-interrupt: socketpair failed\n", stderr)
+            return 1
+        }
+        let srvFD = pair[0]
+        let cliFD = pair[1]
+        defer { close(cliFD) }
+
+        let openReq = LeaseOpenRequest(
+            client: "tern",
+            connId: "self-test-int",
+            epoch: 3,
+            appBundleId: "so.stencil.tern",
+            policy: SpeakPolicy(),
+            windowCount: 1,
+            focusedPane: nil,
+            simFrontmost: .none
+        )
+        guard acceptLease(fd: srvFD, openReq: openReq, leftover: Data()) else {
+            close(srvFD)
+            fputs("[FAIL] self-test-interrupt: acceptLease failed\n", stderr)
+            return 1
+        }
+        controlQueue.sync {}
+
+        let now = monotonicNow()
+        let csKey = CrossSourceKey(ternPane: "99", generation: 0, semanticClass: "complete")
+        let dedupKey = "claude|int-s1|stop|||"
+        let item = QueuedEvent(
+            eventId: "ev-int-1",
+            source: "hook",
+            agent: "claude",
+            event: "stop",
+            session: "int-s1",
+            ternPane: "99",
+            ternGoverned: true,
+            leaseClient: "tern",
+            leaseSessionId: 1,
+            leaseEpoch: 3,
+            crossSourceKey: csKey,
+            nativeObserved: false,
+            nativeNotificationClass: "none",
+            commandName: nil,
+            tookMs: nil,
+            exitStatus: nil,
+            dedupKey: dedupKey,
+            genericDedupKey: nil,
+            priority: 1,
+            project: nil,
+            tool: nil,
+            dedupTool: nil,
+            text: "SECRET_SHOULD_NOT_MIRROR",
+            enqueuedAt: now,
+            simulatedRoute: nil,
+            simulatedRoutePost: nil,
+            dryRun: true
+        )
+        let otherKey = "claude|int-s2|stop|||"
+        cond.lock()
+        recentKeys[dedupKey] = now
+        recentKeys[otherKey] = now + 1.0
+        crossSourceRecent[csKey] = CrossSourceEntry(eventId: item.eventId, source: "hook", recordedAt: now, confirmed: true)
+        cond.unlock()
+
+        let busyVerdict = RouteVerdict(
+            allowed: false,
+            reason: "blocked_mic_busy:TestMic",
+            output: AudioDeviceSnapshot(id: 1, status: noErr, name: "AirPods", uid: "u", transport: "blue", dataSource: "", dataSourceFourCC: "", micState: .idle),
+            input: AudioDeviceSnapshot(id: 2, status: noErr, name: "TestMic", uid: "u2", transport: "blue", dataSource: "", dataSourceFourCC: "", micState: .busy)
+        )
+        handlePlayInterruptedRoute(item: item, verdict: busyVerdict)
+        controlQueue.sync {}
+
+        cond.lock()
+        let rolledBackDedup = (recentKeys[dedupKey] == nil)
+        let keptOtherDedup = (recentKeys[otherKey] == now + 1.0)
+        let rolledBackCS = (crossSourceRecent[csKey] == nil)
+        cond.unlock()
+
+        var frames: [[String: Any]] = []
+        var rawBuf = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let deadline = monotonicNow() + 1.0
+        while frames.count < 3 && monotonicNow() < deadline {
+            while let nlIdx = rawBuf.firstIndex(of: 0x0A) {
+                let lineData = Data(rawBuf[rawBuf.startIndex..<nlIdx])
+                rawBuf.removeSubrange(rawBuf.startIndex...nlIdx)
+                if let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] {
+                    frames.append(obj)
+                }
+            }
+            if frames.count >= 3 { break }
+            let rem = deadline - monotonicNow()
+            if rem <= 0 { break }
+            var pfd = pollfd(fd: cliFD, events: Int16(POLLIN), revents: 0)
+            let prc = poll(&pfd, 1, Int32(max(1.0, ceil(rem * 1000.0))))
+            if prc <= 0 { break }
+            let n = read(cliFD, &chunk, chunk.count)
+            if n <= 0 { break }
+            rawBuf.append(contentsOf: chunk[0..<n])
+        }
+        closeAllControlSessions()
+        controlQueue.sync {}
+
+        let sawMirror = frames.first(where: { ($0["op"] as? String) == "mirror_event" && ($0["event_id"] as? String) == "ev-int-1" })
+        let sawRoute = frames.first(where: { ($0["op"] as? String) == "route_state" })
+        guard rolledBackDedup && keptOtherDedup && rolledBackCS else {
+            fputs("[FAIL] self-test-interrupt: dedup/cs rollback failed (\(rolledBackDedup), \(keptOtherDedup), \(rolledBackCS))\n", stderr)
+            return 1
+        }
+        guard let m = sawMirror,
+              (m["verdict"] as? String) == "blocked_mic_busy",
+              m["text"] == nil else {
+            fputs("[FAIL] self-test-interrupt: bad mirror frame: \(String(describing: sawMirror))\n", stderr)
+            return 1
+        }
+        guard let r = sawRoute,
+              let routeObj = r["route"] as? [String: Any],
+              (routeObj["allowed"] as? Bool) == false,
+              (routeObj["mic_busy"] as? Bool) == true else {
+            fputs("[FAIL] self-test-interrupt: bad route_state frame: \(String(describing: sawRoute))\n", stderr)
+            return 1
+        }
+        print("[PASS] handlePlayInterruptedRoute self-test (dedup+crossSource rollback, no-text mirror, route_state push)")
+        return 0
+    }
+
     func start() throws {
         installSignalHandlers()
         try ensureVolumeMounted(for: baseDir)
@@ -3619,7 +4319,7 @@ final class VoiceNotifyDaemon {
             }
         }
         loadManifestIfNeeded(force: true)
-        _ = checkRoute(requireHeadphones: requireHeadphones) // Warm up CoreAudio handle before accepting connections
+        _ = refreshRouteAndPoolSnapshotSync() // Warm up CoreAudio handle & immutable cache before accepting connections
         try safeUnlinkSocketIfMatch(path: sockPath, expectedDev: nil, expectedIno: nil)
 
         serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -3850,6 +4550,7 @@ var leaseTTLSec: TimeInterval = defaultLeaseTTLSec
 var holdbackMs: Int = defaultHoldbackMs
 var requireHeadphones = false
 var selfTestRoute = false
+var selfTestInterrupt = false
 var checkRouteOnly = false
 
 var idx = 1
@@ -3865,6 +4566,7 @@ while idx < args.count {
     case "--holdback-ms": if idx + 1 < args.count, let v = Int(args[idx + 1]), v >= 0 { holdbackMs = v; idx += 1 }
     case "--require-headphones": requireHeadphones = true
     case "--self-test-route": selfTestRoute = true
+    case "--self-test-interrupt": selfTestInterrupt = true
     case "--check-route": checkRouteOnly = true
     default: break
     }
@@ -3873,6 +4575,17 @@ while idx < args.count {
 
 if selfTestRoute {
     exit(runSelfTestRoute())
+}
+if selfTestInterrupt {
+    let testDaemon = VoiceNotifyDaemon(
+        baseDir: NSTemporaryDirectory(),
+        ttsSockPath: nil,
+        ttsTimeoutSec: 1.0,
+        useTTS: false,
+        allowSimRoute: false,
+        dryRunAll: true
+    )
+    exit(testDaemon.runSelfTestPlayInterruptedRoute())
 }
 if checkRouteOnly {
     let v = checkRoute(requireHeadphones: requireHeadphones)
