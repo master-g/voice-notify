@@ -2046,7 +2046,48 @@ def check_control_channel_and_bridge() -> None:
                 c_old.close()
                 c_new.close()
 
-            print("[PASS] T1.3: overlapping lease_open atomic supersedure + stale callback isolation")
+            # P1-R01 (real UDS): rapid A -> B -> C 3-gen supersedure keeping A & B sockets OPEN on client side ->
+            # daemon MUST supersede & physically close BOTH A and B, leaving live_control_fds == 1!
+            tri_a = ControlClient(sock)
+            tri_b = ControlClient(sock)
+            tri_c = ControlClient(sock)
+            try:
+                tri_a.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "uds-tri-A", "epoch": 11})
+                assert tri_a.recv_op("lease_ack")["conn_id"] == "uds-tri-A"
+                tri_b.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "uds-tri-B", "epoch": 12})
+                tri_c.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "uds-tri-C", "epoch": 13})
+                ack_tc = tri_c.recv_op("lease_ack", timeout=1.0)
+                assert ack_tc["conn_id"] == "uds-tri-C" and ack_tc.get("route_seq", 0) >= 1, ack_tc
+                # Do NOT close tri_a or tri_b; drain them and verify both get lease_superseded + EOF from daemon
+                for label_t, cli_t, expected_cid in (("A", tri_a, "uds-tri-A"), ("B", tri_b, "uds-tri-B")):
+                    saw_sup = False
+                    saw_eof = False
+                    dl = time.monotonic() + 1.5
+                    while time.monotonic() < dl:
+                        line = cli_t.recv_line(timeout=max(0.05, dl - time.monotonic()))
+                        if line is None:
+                            saw_eof = True
+                            break
+                        msg = json.loads(line.decode("utf-8"))
+                        if msg.get("op") == "lease_superseded" and msg.get("conn_id") == expected_cid:
+                            saw_sup = True
+                    assert saw_sup and saw_eof, f"P1-R01 UDS {label_t} failed supersede+EOF: sup={saw_sup}, eof={saw_eof}"
+
+                fd_dl = time.monotonic() + 1.0
+                live_fds = -1
+                while time.monotonic() < fd_dl:
+                    p = send_uds(sock, {"event": "ping"})
+                    live_fds = p.get("live_control_fds", -1)
+                    if live_fds == 1:
+                        break
+                    time.sleep(0.02)
+                assert live_fds == 1, f"P1-R01 UDS: expected live_control_fds == 1 while A & B kept open, got {live_fds}"
+            finally:
+                tri_a.close()
+                tri_b.close()
+                tri_c.close()
+
+            print("[PASS] T1.3: overlapping lease_open atomic supersedure + P1-R01 A->B->C 3-gen cleanup + stale callback isolation")
         finally:
             proc.terminate()
             proc.wait(timeout=3)
@@ -2174,9 +2215,9 @@ def check_control_channel_and_bridge() -> None:
                 c_slow.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "slow-sub", "epoch": 1})
                 assert c_slow.recv_op("lease_ack")["status"] == "ok"
 
-                # Stop reading on c_slow and flood 160 Tern-governed events (~2.5 KB command_name each)
-                # to guarantee UDS kernel buffer saturation (EAGAIN) & bounded mirror queue overflow (> 64 frames).
-                flood_pad = "あ" * 800  # 2400 UTF-8 bytes per mirror_event
+                # Stop reading on c_slow and flood 160 Tern-governed events (~3.6 KB prime-sized UTF-8 frames)
+                # to guarantee UDS kernel buffer saturation (EAGAIN), partial writes, & bounded mirror overflow (> 64 frames).
+                flood_pad = "あ" * 1157  # 3471 UTF-8 bytes (non-power-of-two) per mirror_event
                 total_flood = 160
                 for i in range(total_flood):
                     c_slow.send_json({
@@ -2250,6 +2291,15 @@ def check_control_channel_and_bridge() -> None:
                 }
                 assert len(sat_event_ids) == 10, f"Expected 10 distinct event_ids, got {len(sat_event_ids)}"
 
+                # P2-R03: Trickle-read a few small non-aligned chunks (513 B) first so the daemon's writeSource
+                # wakes up with sub-frame kernel sendbuf space and deterministically executes partial writes!
+                c_slow.sock.settimeout(1.0)
+                for _ in range(8):
+                    tiny = c_slow.sock.recv(513)
+                    assert tiny, "Slow subscriber disconnected during partial-write trickle"
+                    c_slow._buf.extend(tiny)
+                    time.sleep(0.005)
+
                 # Resume reading on c_slow and drain ALL buffered frames + heartbeat_ack
                 c_slow.send_json({"op": "heartbeat", "ts_ms": 9999})
                 saw_route_state = False
@@ -2276,7 +2326,7 @@ def check_control_channel_and_bridge() -> None:
                 assert saw_hb_ack, "Did not receive heartbeat_ack after draining slow subscriber!"
                 assert 10 < mirror_count < total_flood * 2, f"Expected bounded mirror queue (10 < n < {total_flood * 2}), got {mirror_count}"
 
-            # P2-06: Verify daemon actually observed EAGAIN write backpressure and bounded mirror drops on slow-sub!
+            # P2-06 & P2-R03: Verify daemon actually observed EAGAIN backpressure, partial writes (> 0), and bounded mirror drops!
             slow_close_rows = wait_for_log(
                 log_path,
                 lambda rows: any(r.get("event") == "control_session_closed" and r.get("conn_id") == "slow-sub" for r in rows),
@@ -2285,6 +2335,7 @@ def check_control_channel_and_bridge() -> None:
             )
             slow_metrics = next(r for r in slow_close_rows if r.get("event") == "control_session_closed" and r.get("conn_id") == "slow-sub")
             assert slow_metrics.get("write_would_block_count", 0) > 0, f"Slow-sub test did not trigger EAGAIN backpressure: {slow_metrics}"
+            assert slow_metrics.get("partial_write_count", 0) > 0, f"P2-R03: Slow-sub test did not deterministically trigger partial_write_count > 0: {slow_metrics}"
             assert slow_metrics.get("dropped_mirror_frames", 0) > 0, f"Slow-sub test did not trigger bounded mirror drops: {slow_metrics}"
             print(f"[PASS] T1.4: slow-sub EAGAIN={slow_metrics['write_would_block_count']} partial={slow_metrics['partial_write_count']} drops={slow_metrics['dropped_mirror_frames']} mirrors={mirror_count}, 10 Hooks all enqueued max={max_sat_ms:.1f}ms (<80ms)")
 
@@ -2488,7 +2539,82 @@ def check_control_channel_and_bridge() -> None:
                         break
                     time.sleep(0.02)
                 assert send_uds(sock, {"event": "ping"})["lease_active"] is False, "Daemon lease stayed active after stalled bridge stdin EOF!"
-                print(f"[PASS] T1.5: --bridge security, legacy probe, full-duplex, P1-04 dual-priority stdout queue, supersede, stdout-stall stdin-EOF release ({eof_ms:.1f}ms)")
+
+                # P1-R04a: Bridge exits non-zero with fcntl_getfl_failed if STDIN_FILENO is closed/invalid (nonblock setup fails)
+                bad_fd_res = subprocess.run(
+                    [str(HOOK_BIN), "--bridge", "--sock", sock],
+                    preexec_fn=lambda: os.close(0),
+                    capture_output=True,
+                    timeout=3.0,
+                )
+                assert bad_fd_res.returncode != 0 and "fcntl_getfl_failed" in bad_fd_res.stderr.decode("utf-8"), bad_fd_res
+
+                # P1-R04b: Continuous high-frequency mirror flood from socket while stdout is backpressured ->
+                # per-round read budget MUST prevent starving STDIN EOF!
+                flood_sock = base / "flood_mock.sock"
+                flood_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                flood_srv.bind(str(flood_sock))
+                os.chmod(flood_sock, 0o600)
+                flood_srv.listen(4)
+                flood_srv.settimeout(0.2)
+                flood_stop = threading.Event()
+                flood_connected = threading.Event()
+                mirror_chunk = (
+                    json.dumps({"op": "mirror_event", "event_id": "m-flood", "event_seq": 1, "verdict": "enqueued", "command_name": "X" * 1800}) + "\n"
+                ).encode("utf-8") * 4
+
+                def _serve_flood_mock() -> None:
+                    while not flood_stop.is_set():
+                        try:
+                            conn, _ = flood_srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        with conn:
+                            conn.settimeout(1.0)
+                            first = conn.recv(4096)
+                            if b'"ping"' in first:
+                                conn.sendall(b'{"status":"ok","bridge_protocol":1}\n')
+                                continue
+                            flood_connected.set()
+                            conn.settimeout(0.2)
+                            while not flood_stop.is_set():
+                                try:
+                                    conn.sendall(mirror_chunk)
+                                except (BrokenPipeError, ConnectionResetError, OSError):
+                                    break
+                                except socket.timeout:
+                                    continue
+
+                flood_thr = threading.Thread(target=_serve_flood_mock, daemon=True)
+                flood_thr.start()
+                b_flood = subprocess.Popen(
+                    [str(HOOK_BIN), "--bridge", "--sock", str(flood_sock)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                try:
+                    assert b_flood.stdin and b_flood.stdout
+                    b_flood.stdin.write(b'{"op":"lease_open","protocol":1,"client":"tern","conn_id":"bf","epoch":1}\n')
+                    b_flood.stdin.flush()
+                    assert flood_connected.wait(timeout=2.0), "Flood mock did not receive bridge connection"
+                    time.sleep(0.1)  # Let continuous mirror flood saturate stdout pipe & keep sockFD continuously readable
+                    t0_fl = time.perf_counter()
+                    b_flood.stdin.close()
+                    rc_fl = b_flood.wait(timeout=1.5)
+                    fl_ms = (time.perf_counter() - t0_fl) * 1000.0
+                    assert rc_fl == 0 and fl_ms < 500.0, f"P1-R04: Bridge starved stdin EOF under continuous mirror flood: rc={rc_fl}, ms={fl_ms:.1f}"
+                finally:
+                    flood_stop.set()
+                    flood_srv.close()
+                    if b_flood.poll() is None:
+                        b_flood.kill()
+                        b_flood.wait(timeout=2)
+                    flood_thr.join(timeout=2.0)
+
+                print(f"[PASS] T1.5: --bridge security, legacy probe, full-duplex, P1-04/P1-R04 nonblock check & per-round budget ({eof_ms:.1f}ms / flood-EOF {fl_ms:.1f}ms)")
             finally:
                 if b2.poll() is None:
                     b2.kill()
@@ -2821,27 +2947,61 @@ def check_speak_policy_arbitration() -> None:
             expected_action = "dry_run_play" if host_ping["allowed"] else "blocked_preplay"
 
             # 1) sim_frontmost ALONE without sim_route and with explicit dry_run=False!
+            # P2-R03: Independently verify effective_dry_run == True on BOTH enqueued & terminal logs regardless of host mic state.
             r_fm_only = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-fm-only", "tern_pane": "42", "sim_frontmost": "com.apple.Safari", "dry_run": False})
             assert r_fm_only["status"] == "enqueued", r_fm_only
             rows_fm = wait_for_log(
                 log_path,
-                lambda rows: any(row.get("event_id") == r_fm_only["event_id"] and row.get("action") == expected_action for row in rows),
-                desc=f"sim_frontmost alone forced {expected_action} without --dry-run-all",
+                lambda rows: any(row.get("event_id") == r_fm_only["event_id"] and row.get("action") == "enqueued" for row in rows)
+                and any(row.get("event_id") == r_fm_only["event_id"] and row.get("action") in ("dry_run_play", "blocked_preplay") for row in rows),
+                desc="sim_frontmost alone logged effective_dry_run without --dry-run-all",
             )
+            fm_enq = next(row for row in rows_fm if row.get("event_id") == r_fm_only["event_id"] and row.get("action") == "enqueued")
+            fm_term = next(row for row in rows_fm if row.get("event_id") == r_fm_only["event_id"] and row.get("action") in ("dry_run_play", "blocked_preplay"))
+            assert fm_enq.get("effective_dry_run") is True, f"P2-R03: sim_frontmost alone did not set effective_dry_run=True on enqueue: {fm_enq}"
+            assert fm_term.get("effective_dry_run") is True and fm_term.get("action") != "played", f"P2-R03: sim_frontmost alone terminal log missing effective_dry_run=True: {fm_term}"
             assert not any(row.get("action") == "played" for row in rows_fm), "sim_frontmost alone triggered real audio playback!"
 
-            # 2) Empty string / null sim_route with explicit dry_run=False still forces dry-run!
+            # 2) Empty string / null sim_route with explicit dry_run=False still forces effective_dry_run=True!
             for idx_e, empty_val in enumerate(("", None)):
                 r_emp = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"dry-empty-sim-{idx_e}", "sim_route": empty_val, "dry_run": False})
                 assert r_emp["status"] == "enqueued", r_emp
                 rows_emp = wait_for_log(
                     log_path,
-                    lambda rows, eid=r_emp["event_id"]: any(row.get("event_id") == eid and row.get("action") == expected_action for row in rows),
-                    desc=f"empty sim_route={empty_val!r} forced {expected_action}",
+                    lambda rows, eid=r_emp["event_id"]: any(row.get("event_id") == eid and row.get("action") == "enqueued" for row in rows)
+                    and any(row.get("event_id") == eid and row.get("action") in ("dry_run_play", "blocked_preplay") for row in rows),
+                    desc=f"empty sim_route={empty_val!r} forced effective_dry_run",
                 )
+                emp_enq = next(row for row in rows_emp if row.get("event_id") == r_emp["event_id"] and row.get("action") == "enqueued")
+                emp_term = next(row for row in rows_emp if row.get("event_id") == r_emp["event_id"] and row.get("action") in ("dry_run_play", "blocked_preplay"))
+                assert emp_enq.get("effective_dry_run") is True and emp_term.get("effective_dry_run") is True, (emp_enq, emp_term)
                 assert not any(row.get("action") == "played" for row in rows_emp), f"Empty sim_route={empty_val!r} triggered real playback!"
 
-            # 3) Unknown sim_* field rejected with bad_sim_field
+            # 3) Lease-level sim_frontmost (no event sim_*, explicit dry_run=False) also forces effective_dry_run=True!
+            with ControlClient(sock) as c_lfm:
+                c_lfm.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "dry-lease-fm",
+                    "epoch": 1,
+                    "sim_frontmost": "com.apple.Safari",
+                })
+                assert c_lfm.recv_op("lease_ack")["status"] == "ok"
+                r_lfm = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-lease-fm-ev", "tern_pane": "42", "dry_run": False})
+                assert r_lfm["status"] == "enqueued", r_lfm
+                rows_lfm = wait_for_log(
+                    log_path,
+                    lambda rows, eid=r_lfm["event_id"]: any(row.get("event_id") == eid and row.get("action") == "enqueued" for row in rows)
+                    and any(row.get("event_id") == eid and row.get("action") in ("dry_run_play", "blocked_preplay") for row in rows),
+                    desc="lease-level sim_frontmost forced effective_dry_run",
+                )
+                lfm_enq = next(row for row in rows_lfm if row.get("event_id") == r_lfm["event_id"] and row.get("action") == "enqueued")
+                lfm_term = next(row for row in rows_lfm if row.get("event_id") == r_lfm["event_id"] and row.get("action") in ("dry_run_play", "blocked_preplay"))
+                assert lfm_enq.get("effective_dry_run") is True and lfm_term.get("effective_dry_run") is True, (lfm_enq, lfm_term)
+                assert not any(row.get("action") == "played" for row in rows_lfm)
+
+            # 4) Unknown sim_* field rejected with bad_sim_field
             assert send_uds(sock, {"event": "ping", "sim_foo": "x"})["status"] == "bad_sim_field"
             assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-bad-sim", "sim_foo": None})["status"] == "bad_sim_field"
         finally:
@@ -3442,6 +3602,7 @@ def check_dual_source_fusion_and_holdback() -> None:
         # while claude:stop IS present and valid. Include tern:error for the positive-confirmation control case.
         manifest_p106 = {
             "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "cs", "wav": str(wav_claude), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:permission_prompt#0": {"agent": "claude", "event": "permission_prompt", "voice": "default", "text": "cp", "wav": str(wav_claude), "duration_s": 1.0, "f0_med_hz": 350.0},
             "claude:error#0": {"agent": "claude", "event": "error", "voice": "default", "text": "ce", "wav": str(wav_claude), "duration_s": 1.0, "f0_med_hz": 350.0},
             "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "te", "wav": str(wav_tern_err), "duration_s": 1.0, "f0_med_hz": 350.0},
         }
@@ -3472,7 +3633,7 @@ def check_dual_source_fusion_and_holdback() -> None:
                     raw = c.recv(4096)
                     if b"p106-hold-worker" in raw:
                         gate_enter.set()
-                        gate_go.wait(timeout=3.0)
+                        gate_go.wait(timeout=6.0)
                     try:
                         c.sendall(b'{"status":"error","error":"no_rt_tts"}\n')
                     except OSError:
@@ -3537,10 +3698,17 @@ def check_dual_source_fusion_and_holdback() -> None:
                 assert r_hk_cand["status"] == "suppressed_dual_source", r_hk_cand
 
                 # 4) Release workerLoop -> native hits no_safe_clip -> Hook candidate MUST automatically re-enqueue & dry_run_play!
+                # Also verify P1-R09 strictly increasing event_seq: suppressed_dual_source < enqueued < dry_run_play!
                 gate_go.set()
                 _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-noclip" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="p106 native no_safe_clip", collected=mirrors_p106)
                 m_replay = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_hk_cand["event_id"] and m.get("verdict") == "dry_run_play", timeout=2.0, desc="p106 hook candidate replayed", collected=mirrors_p106)
                 assert m_replay["verdict"] == "dry_run_play", m_replay
+                hk1_mirrors = [m for m in mirrors_p106 if m.get("event_id") == r_hk_cand["event_id"]]
+                seq_by_v = {m["verdict"]: m.get("event_seq") for m in hk1_mirrors}
+                assert isinstance(seq_by_v.get("suppressed_dual_source"), int) and isinstance(seq_by_v.get("enqueued"), int) and isinstance(seq_by_v.get("dry_run_play"), int), hk1_mirrors
+                assert seq_by_v["suppressed_dual_source"] < seq_by_v["enqueued"] < seq_by_v["dry_run_play"], (
+                    f"P1-R09: expected strictly increasing event_seq across replay transitions, got {seq_by_v}"
+                )
 
                 # 5) Control case: when tern_native DOES have a valid clip (tern:error), candidate is discarded (NO double-speak!)
                 gate_enter.clear()
@@ -3558,17 +3726,143 @@ def check_dual_source_fusion_and_holdback() -> None:
                     "tern_pane": "751",
                     "sim_route": "airpods_ok",
                 })
-                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 valid native enqueued", collected=mirrors_p106)
+                m_ok_enq = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 valid native enqueued", collected=mirrors_p106)
                 r_hk_no_replay = send_uds(sock, {"agent": "claude", "event": "error", "session": "p106-hk2", "tern_pane": "751", "sim_route": "airpods_ok"})
                 assert r_hk_no_replay["status"] == "suppressed_dual_source", r_hk_no_replay
                 gate_go.set()
-                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="p106 valid native played", collected=mirrors_p106)
+                m_ok_play = _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-okclip" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="p106 valid native played", collected=mirrors_p106)
+                assert m_ok_enq["event_seq"] < m_ok_play["event_seq"], (
+                    f"P1-R09: enqueued.event_seq ({m_ok_enq['event_seq']}) must be < dry_run_play.event_seq ({m_ok_play['event_seq']})"
+                )
                 time.sleep(0.15)
                 rows_p106 = read_logs(log_path)
                 assert not any(r.get("event_id") == r_hk_no_replay["event_id"] and r.get("action") == "dry_run_play" for r in rows_p106), (
                     "P1-06: Hook candidate wrongly replayed even though tern_native resolved a valid clip!"
                 )
-            print("[PASS] P1-06: no_safe_clip automatically replays compatible suppressed Hook candidate (and confirmed clip suppresses replay)")
+
+                # 6) P1-R05: Multiple sequential permission Hooks (Bash + Edit) under same CrossSourceKey while
+                # native attention is unconfirmed, held past 3s cross-source window (3.15s < 60s ttlSec) ->
+                # BOTH Bash and Edit MUST replay and play without overwriting each other or expiring at 3s!
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-blk-3", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p106-nat-perm-noclip",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "permission_prompt",
+                    "session": "p106-np",
+                    "tern_pane": "752",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-perm-noclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 native perm enqueued", collected=mirrors_p106)
+
+                r_bash = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "dedup_tool": "Bash", "session": "p106-perm-s", "tern_pane": "752", "sim_route": "airpods_ok"})
+                r_edit = send_uds(sock, {"agent": "claude", "event": "permission_prompt", "dedup_tool": "Edit", "session": "p106-perm-s", "tern_pane": "752", "sim_route": "airpods_ok"})
+                assert r_bash["status"] == "suppressed_dual_source" and r_edit["status"] == "suppressed_dual_source", (r_bash, r_edit)
+
+                # Hold past the 3.0s cross-source window to prove saved candidates follow 60s ttlSec, NOT 3s!
+                time.sleep(3.15)
+                gate_go.set()
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-perm-noclip" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="p106 native perm no_safe_clip", collected=mirrors_p106)
+                m_bash_play = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_bash["event_id"] and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-R05 Bash candidate replayed", collected=mirrors_p106)
+                m_edit_play = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_edit["event_id"] and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-R05 Edit candidate replayed", collected=mirrors_p106)
+                assert m_bash_play["dedup_tool"] == "Bash" and m_edit_play["dedup_tool"] == "Edit", (m_bash_play, m_edit_play)
+
+                # 7) P1-R06a: Hook arrives while muted=True -> MUST be rejected immediately as suppressed_muted (NOT saved);
+                # unmuting before native hits no_safe_clip MUST NOT resurrect the old muted-period Hook!
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-blk-4", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p106-nat-mute-noclip",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "stop",
+                    "session": "p106-nm",
+                    "tern_pane": "753",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-mute-noclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 native mute-case enqueued", collected=mirrors_p106)
+
+                # Mute now, send Hook -> must return suppressed_muted and NOT be saved as candidate
+                ctrl.send_json({"op": "lease_update", "policy": {"mode": "always", "muted": True, "high_priority_passthrough": True}})
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 1})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+                r_muted_hk = send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-muted-hk", "tern_pane": "753", "sim_route": "airpods_ok"})
+                assert r_muted_hk["status"] == "suppressed_muted", f"P1-R06a: muted arrival should return suppressed_muted, got {r_muted_hk}"
+
+                # Unmute before native settles -> native hits no_safe_clip, muted Hook must NEVER resurrect!
+                ctrl.send_json({"op": "lease_update", "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True}})
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 2})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+                gate_go.set()
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-mute-noclip" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="p106 native mute-case no_safe_clip", collected=mirrors_p106)
+                time.sleep(0.15)
+                rows_r06a = read_logs(log_path)
+                assert not any(r.get("event_id") == r_muted_hk["event_id"] and r.get("action") in ("enqueued", "dry_run_play") for r in rows_r06a), (
+                    "P1-R06a: Hook from muted period was wrongly resurrected after unmute!"
+                )
+
+                # 8) P1-R06b: Hook arrives while Tern is in background (passes arrival policy, stored as candidate),
+                # then user switches Tern to foreground on focused_pane under unfocused_pane before replay ->
+                # replay MUST re-read current frontmost/policy and suppress as suppressed_focus!
+                ctrl.send_json({
+                    "op": "lease_update",
+                    "policy": {"mode": "unfocused_pane", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                    "focused_pane_action": "set",
+                    "focused_pane": "754",
+                    "sim_frontmost": "com.apple.Safari",
+                })
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 3})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+                gate_enter.clear()
+                gate_go.clear()
+                assert send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-blk-5", "text": "p106-hold-worker", "sim_route": "airpods_ok"})["status"] == "enqueued"
+                assert gate_enter.wait(timeout=2.0)
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "p106-nat-fg-noclip",
+                    "source": "tern_native",
+                    "agent": "goose",
+                    "event": "stop",
+                    "session": "p106-nfg",
+                    "tern_pane": "754",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-fg-noclip" and m.get("verdict") == "enqueued", timeout=2.0, desc="p106 native fg-case enqueued", collected=mirrors_p106)
+
+                # Hook arrives while Tern is in background (no event-level sim_frontmost -> inherits lease/live frontmost)
+                r_fg_hk = send_uds(sock, {"agent": "claude", "event": "stop", "session": "p106-fg-hk", "tern_pane": "754", "sim_route": "airpods_ok"})
+                assert r_fg_hk["status"] == "suppressed_dual_source", r_fg_hk
+
+                # Switch Tern to foreground BEFORE releasing workerLoop!
+                ctrl.send_json({"op": "lease_update", "sim_frontmost": "so.stencil.tern"})
+                ctrl.send_json({"op": "heartbeat", "ts_ms": 4})
+                assert ctrl.recv_op("heartbeat_ack")["status"] == "ok"
+
+                gate_go.set()
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "p106-nat-fg-noclip" and m.get("verdict") == "no_safe_clip", timeout=2.0, desc="p106 native fg-case no_safe_clip", collected=mirrors_p106)
+                m_fg_sup = _wait_mirror(ctrl, lambda m: m.get("event_id") == r_fg_hk["event_id"] and m.get("verdict") == "suppressed_focus", timeout=2.0, desc="P1-R06b candidate suppressed by foreground policy at replay", collected=mirrors_p106)
+                assert m_fg_sup["reason"] == "unfocused_pane_focused", m_fg_sup
+                time.sleep(0.12)
+                rows_r06b = read_logs(log_path)
+                assert not any(r.get("event_id") == r_fg_hk["event_id"] and r.get("action") == "dry_run_play" for r in rows_r06b), (
+                    "P1-R06b: Candidate played despite Tern becoming frontmost on focused_pane before replay!"
+                )
+
+            print("[PASS] P1-06 / P1-R05 / P1-R06 / P1-R09: multi-candidate Layer-3 replay (Bash+Edit >3s TTL), arrival mute check, live foreground replay re-arbitration & monotonic event_seq")
         finally:
             gate_go.set()
             gate_stop.set()
@@ -3810,13 +4104,20 @@ def check_neutral_fallback_and_readiness() -> None:
                     assert m["verdict"] == "no_safe_clip", f"{eid} must return no_safe_clip instead of speaking incompatible clip: {m}"
 
                 # Hot-reload manifest: add tern:error (5/6 pools) -> command_failed falls back to tern:error
+                # P1-R02: ping_route performs an async refresh and returns the fresh snapshot with req_id + route_seq.
                 manifest_5 = dict(manifest_4)
                 manifest_5["tern:error#0"] = {"agent": "tern", "event": "error", "voice": "default", "text": "er", "wav": str(wavs["tern_error"]), "duration_s": 1.0, "f0_med_hz": 350.0}
                 time.sleep(0.05)
                 (cache_dir / "manifest.json").write_text(json.dumps(manifest_5), encoding="utf-8")
+                ctrl.send_json({"op": "ping_route", "req_id": "t32-reload-5"})
+                rs5 = ctrl.recv_op("route_state")
+                assert rs5.get("req_id") == "t32-reload-5" and rs5.get("route_seq", 0) >= 1, rs5
+                assert rs5["tern_pools_ready"] is False, rs5
+                assert sorted(rs5["tern_pools_available"]) == [p for p in required_tern_pools if p != "tern:command_failed"], rs5
+                # Subsequent heartbeat_ack also reflects the updated cached snapshot immediately
                 ctrl.send_json({"op": "heartbeat", "ts_ms": int(time.time() * 1000)})
                 hb5 = ctrl.recv_op("heartbeat_ack")
-                assert hb5["tern_pools_ready"] is False, hb5
+                assert hb5["tern_pools_ready"] is False and hb5.get("route_seq", 0) >= rs5["route_seq"], hb5
                 assert sorted(hb5["tern_pools_available"]) == [p for p in required_tern_pools if p != "tern:command_failed"], hb5
 
                 for eid, src, ag in (("p5-tern-cf", "tern_command", "tern"), ("p5-goose-cf", "tern_native", "goose")):
@@ -3924,6 +4225,139 @@ def check_neutral_fallback_and_readiness() -> None:
             proc.terminate()
             proc.wait(timeout=3)
 
+    # T3.4 (P1-R07 + P1-R08): With runtime TTS ENABLED (no --no-tts) + MockTTSServer:
+    # - P1-R07: external unleased/no-pane agent=" tern " / "\tTERN\n" MUST normalize to "tern", return no_safe_clip, ZERO TTS calls!
+    # - P1-R08: tern static command_failed missing tern:command_failed:
+    #   (1) with tern:error present -> hits static tern:error (ZERO TTS calls)
+    #   (2) with BOTH tern:command_failed & tern:error missing (tern:stop present) -> no_safe_clip (ZERO TTS calls, NEVER tern:stop)
+    #   (3) with explicit dynamic `text` on ternGoverned agent="tern" -> runtime TTS still works!
+    with tempfile.TemporaryDirectory(prefix="vn-t03-tts-gates-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_tern_err = cache_dir / "tern_error.wav"
+        wav_tern_stop = cache_dir / "tern_stop.wav"
+        wav_rt = cache_dir / "rt_ok.wav"
+        for w in (wav_tern_err, wav_tern_stop, wav_rt):
+            w.write_bytes(b"RIFF")
+
+        manifest_with_err = {
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "er", "wav": str(wav_tern_err), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "st", "wav": str(wav_tern_stop), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest_with_err), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        tts_sock = base / "tts.sock"
+        log_path = base / "logs" / "daemon.jsonl"
+        mock_tts = MockTTSServer(tts_sock, wav_rt)
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--tts-timeout", "0.5", "--allow-sim-route", "--dry-run-all", "--lease-ttl-sec", "30.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock)
+
+            # P1-R07: No active lease -> padded/mixed-case " tern " MUST be blocked with no_safe_clip and ZERO TTS calls!
+            for raw_ag in (" tern ", "\tTERN\n", "  TeRn  "):
+                r_pad = send_uds(sock, {"agent": raw_ag, "event": "stop", "session": f"r07-nl-{repr(raw_ag)}", "sim_route": "airpods_ok"})
+                assert r_pad["status"] == "enqueued", r_pad
+                wait_for_log(
+                    log_path,
+                    lambda rs, eid=r_pad["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
+                    desc=f"P1-R07 unleased {raw_ag!r} blocked",
+                )
+            assert len(mock_tts.requests) == 0, f"P1-R07: padded 'tern' bypassed namespace gate and called TTS: {mock_tts.requests}"
+
+            mirrors_r08: list[dict] = []
+            with ControlClient(sock) as ctrl:
+                ctrl.send_json({
+                    "op": "lease_open",
+                    "protocol": 1,
+                    "client": "tern",
+                    "conn_id": "t34-tts-1",
+                    "epoch": 1,
+                    "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                    "window_count": 1,
+                })
+                assert ctrl.recv_op("lease_ack")["status"] == "ok"
+
+                # P1-R07 with active lease but NO tern_pane -> external padded " tern " still blocked (even with text!)
+                r_pad_ext = send_uds(sock, {"agent": " tern ", "event": "stop", "text": "spoof", "session": "r07-ext-txt", "sim_route": "airpods_ok"})
+                assert r_pad_ext["status"] == "enqueued", r_pad_ext
+                wait_for_log(
+                    log_path,
+                    lambda rs, eid=r_pad_ext["event_id"]: any(x.get("event_id") == eid and x.get("action") == "no_safe_clip" for x in rs),
+                    desc="P1-R07 external padded tern with text blocked",
+                )
+                assert len(mock_tts.requests) == 0, f"P1-R07: external padded 'tern' with text called TTS: {mock_tts.requests}"
+
+                # P1-R08 (1): Missing tern:command_failed, tern:error present -> MUST use static tern:error with ZERO TTS calls!
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "r08-cf-err",
+                    "source": "tern_command",
+                    "agent": "tern",
+                    "event": "command_failed",
+                    "session": "r08-1",
+                    "tern_pane": "910",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "r08-cf-err" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-R08 cf -> tern:error", collected=mirrors_r08)
+                rows_r08_1 = wait_for_log(log_path, lambda rs: any(x.get("event_id") == "r08-cf-err" and x.get("action") == "dry_run_play" for x in rs), desc="log r08-cf-err")
+                play_r08_1 = next(x for x in rows_r08_1 if x.get("event_id") == "r08-cf-err" and x.get("action") == "dry_run_play")
+                assert play_r08_1["wav"] == str(wav_tern_err) and play_r08_1["source"] == "cache", play_r08_1
+                assert len(mock_tts.requests) == 0, f"P1-R08(1): static tern:command_failed invoked runtime TTS instead of tern:error fallback: {mock_tts.requests}"
+
+                # P1-R08 (2): Hot-reload manifest removing tern:error (leaving only tern:stop) ->
+                # command_failed MUST return no_safe_clip with ZERO TTS calls and NEVER speak tern:stop!
+                manifest_no_fail = {
+                    "tern:stop#0": manifest_with_err["tern:stop#0"],
+                }
+                time.sleep(0.05)
+                (cache_dir / "manifest.json").write_text(json.dumps(manifest_no_fail), encoding="utf-8")
+                ctrl.send_json({"op": "ping_route", "req_id": "r08-reload"})
+                assert ctrl.recv_op("route_state")["req_id"] == "r08-reload"
+
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "r08-cf-none",
+                    "source": "tern_command",
+                    "agent": "tern",
+                    "event": "command_failed",
+                    "session": "r08-2",
+                    "tern_pane": "910",
+                    "sim_route": "airpods_ok",
+                })
+                m_none = _wait_mirror(ctrl, lambda m: m.get("event_id") == "r08-cf-none" and m.get("verdict") in ("no_safe_clip", "dry_run_play"), timeout=2.0, desc="P1-R08 cf no_safe_clip", collected=mirrors_r08)
+                assert m_none["verdict"] == "no_safe_clip", f"P1-R08(2): expected no_safe_clip when both fail pools missing, got {m_none}"
+                assert len(mock_tts.requests) == 0, f"P1-R08(2): missing fail pools bypassed contract via runtime TTS: {mock_tts.requests}"
+
+                # P1-R08 (3): Explicit dynamic `text` on ternGoverned agent="tern" STILL uses runtime TTS!
+                ctrl.send_json({
+                    "op": "emit",
+                    "event_id": "r08-dyn-txt",
+                    "source": "tern_test",
+                    "agent": "tern",
+                    "event": "command_failed",
+                    "text": "custom dynamic alert",
+                    "session": "r08-3",
+                    "sim_route": "airpods_ok",
+                })
+                _wait_mirror(ctrl, lambda m: m.get("event_id") == "r08-dyn-txt" and m.get("verdict") == "dry_run_play", timeout=2.0, desc="P1-R08 dynamic text runtime TTS", collected=mirrors_r08)
+                assert len(mock_tts.requests) == 1 and mock_tts.requests[0].get("agent") == "tern", mock_tts.requests
+
+            print("[PASS] T3.4 (P1-R07 + P1-R08): padded ' tern ' blocked under TTS, static tern fallback chain precedes runtime TTS & preserves no_safe_clip fail-pool contract")
+        finally:
+            mock_tts.close()
+            proc.terminate()
+            proc.wait(timeout=3)
+
 
 def main() -> None:
     os.environ.pop("VOICE_NOTIFY_SUMMARY", None)  # set when run inside a session that has the summary mod
@@ -3936,6 +4370,8 @@ def main() -> None:
     subprocess.check_call([str(DAEMON_BIN), "--self-test-route"])
     # P1-05 & P1-14: Execute Swift handlePlayInterruptedRoute() self-test (dedup rollback + route_state push + no text leak)
     subprocess.check_call([str(DAEMON_BIN), "--self-test-interrupt"])
+    # P1-R01, P1-R02, P1-R03: Deterministic Swift concurrency self-test (A->B->C supersedure, non-blocking coalesced heartbeat, monotonic route_seq)
+    subprocess.check_call([str(DAEMON_BIN), "--self-test-concurrency"])
 
     # Check --check-route schema includes fail-closed mic_state and require_headphones toggle
     route_out = json.loads(subprocess.check_output([str(DAEMON_BIN), "--check-route"]).decode("utf-8"))

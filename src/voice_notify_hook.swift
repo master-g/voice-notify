@@ -501,8 +501,11 @@ private struct BridgeWriteQueue {
         pendingBytes += frame.count
     }
 
-    mutating func flush(to fd: Int32) -> BridgeFlushStatus {
-        while true {
+    mutating func flush(to fd: Int32, maxBytes: Int = 64 * 1024, maxIters: Int = 16) -> BridgeFlushStatus {
+        var totalWritten = 0
+        var iters = 0
+        while totalWritten < maxBytes && iters < maxIters {
+            iters += 1
             if active == nil {
                 guard !pending.isEmpty else { return .drained }
                 let next = pending.removeFirst()
@@ -517,6 +520,7 @@ private struct BridgeWriteQueue {
                 return Darwin.write(fd, base.advanced(by: offset), remaining)
             }
             if n > 0 {
+                totalWritten += n
                 offset += n
                 if offset >= frame.count {
                     active = nil
@@ -532,6 +536,7 @@ private struct BridgeWriteQueue {
                 return .brokenPipe
             }
         }
+        return hasData ? .wouldBlock : .drained
     }
 }
 
@@ -569,8 +574,11 @@ private struct BridgeStdoutQueue {
         mirrorBytes += frame.count
     }
 
-    mutating func flush(to fd: Int32) -> BridgeFlushStatus {
-        while true {
+    mutating func flush(to fd: Int32, maxBytes: Int = 64 * 1024, maxIters: Int = 16) -> BridgeFlushStatus {
+        var totalWritten = 0
+        var iters = 0
+        while totalWritten < maxBytes && iters < maxIters {
+            iters += 1
             if active == nil {
                 if !controlFrames.isEmpty {
                     let next = controlFrames.removeFirst()
@@ -593,6 +601,7 @@ private struct BridgeStdoutQueue {
                 return Darwin.write(fd, base.advanced(by: offset), remaining)
             }
             if n > 0 {
+                totalWritten += n
                 offset += n
                 if offset >= frame.count {
                     active = nil
@@ -608,6 +617,7 @@ private struct BridgeStdoutQueue {
                 return .brokenPipe
             }
         }
+        return hasData ? .wouldBlock : .drained
     }
 }
 
@@ -621,6 +631,18 @@ private func parseBridgeFrameOp(_ lineData: Data) -> String? {
 private func runBridgeMode(sockPath: String) -> Never {
     signal(SIGTERM, handleBridgeSignal)
     signal(SIGINT, handleBridgeSignal)
+
+    // P1-R04: Validate & configure STDIN/STDOUT non-blocking BEFORE opening any sockets so a closed fd 0/1
+    // cannot be silently reused by socket() and any fcntl failure immediately exits non-zero.
+    for (fdName, fd) in [("stdin", STDIN_FILENO), ("stdout", STDOUT_FILENO)] {
+        let fl = fcntl(fd, F_GETFL, 0)
+        guard fl >= 0 else {
+            bridgeErrorExit("fcntl_getfl_failed", detail: ["fd": fdName, "errno": Int(errno)])
+        }
+        guard fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0 else {
+            bridgeErrorExit("fcntl_setfl_nonblock_failed", detail: ["fd": fdName, "errno": Int(errno)])
+        }
+    }
 
     validateBridgeSocket(path: sockPath)
     probeBridgeProtocol(sockPath: sockPath)
@@ -638,13 +660,20 @@ private func runBridgeMode(sockPath: String) -> Never {
         bridgeErrorExit("connect_failed", detail: ["path": sockPath])
     }
 
-    for fd in [STDIN_FILENO, STDOUT_FILENO, sockFD] {
-        let fl = fcntl(fd, F_GETFL, 0)
-        if fl >= 0 {
-            _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK)
-        }
+    let sockFl = fcntl(sockFD, F_GETFL, 0)
+    guard sockFl >= 0 else {
+        let err = Int(errno)
+        close(sockFD)
+        bridgeErrorExit("fcntl_getfl_failed", detail: ["fd": "socket", "errno": err])
+    }
+    guard fcntl(sockFD, F_SETFL, sockFl | O_NONBLOCK) == 0 else {
+        let err = Int(errno)
+        close(sockFD)
+        bridgeErrorExit("fcntl_setfl_nonblock_failed", detail: ["fd": "socket", "errno": err])
     }
 
+    let maxBytesPerPollRound = 64 * 1024
+    let maxItersPerPollRound = 16
     var stdinBuf = Data()
     var sockBuf = Data()
     var toSock = BridgeWriteQueue(maxFrames: 128, maxBytes: 256 * 1024)
@@ -736,7 +765,14 @@ private func runBridgeMode(sockPath: String) -> Never {
             pollfd(fd: sockEOF ? -1 : sockFD, events: sockEvents, revents: 0),
         ]
 
-        let prc = poll(&pfds, nfds_t(pfds.count), 100)
+        let pollTimeoutMs: Int32
+        if let dd = drainDeadline {
+            let remMs = Int32(max(1.0, min(100.0, ceil((dd - monotonicNow()) * 1000.0))))
+            pollTimeoutMs = remMs
+        } else {
+            pollTimeoutMs = 100
+        }
+        let prc = poll(&pfds, nfds_t(pfds.count), pollTimeoutMs)
         if prc < 0 {
             if errno == EINTR { continue }
             closeAndExit(1)
@@ -749,13 +785,17 @@ private func runBridgeMode(sockPath: String) -> Never {
             closeAndExit(0)
         }
         if (inRev & Int16(POLLIN)) != 0 {
-            while !toSock.isFull {
+            var stdinReadBytes = 0
+            var stdinReadIters = 0
+            while !toSock.isFull && stdinReadBytes < maxBytesPerPollRound && stdinReadIters < maxItersPerPollRound {
+                stdinReadIters += 1
                 let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
                 if n > 0 {
+                    stdinReadBytes += n
                     stdinBuf.append(contentsOf: chunk[0..<n])
                     drainStdinFrames()
                     if !sockEOF && toSock.hasData {
-                        if toSock.flush(to: sockFD) == .brokenPipe {
+                        if toSock.flush(to: sockFD, maxBytes: maxBytesPerPollRound, maxIters: maxItersPerPollRound) == .brokenPipe {
                             sockEOF = true
                         }
                     }
@@ -779,7 +819,7 @@ private func runBridgeMode(sockPath: String) -> Never {
             closeAndExit(0)
         }
         if (outRev & Int16(POLLOUT)) != 0 {
-            if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
+            if toStdout.flush(to: STDOUT_FILENO, maxBytes: maxBytesPerPollRound, maxIters: maxItersPerPollRound) == .brokenPipe {
                 closeAndExit(0)
             }
             if !sockBuf.isEmpty && !gotSuperseded && !toStdout.isControlFull {
@@ -787,11 +827,11 @@ private func runBridgeMode(sockPath: String) -> Never {
             }
         }
 
-        // 3. Multiplex sockFD write & read.
+        // 3. Multiplex sockFD write & read (bounded per-round budget prevents starving STDIN EOF on mirror floods).
         if !sockEOF {
             let sockRev = pfds[2].revents
             if (sockRev & Int16(POLLOUT)) != 0 {
-                if toSock.flush(to: sockFD) == .brokenPipe {
+                if toSock.flush(to: sockFD, maxBytes: maxBytesPerPollRound, maxIters: maxItersPerPollRound) == .brokenPipe {
                     sockEOF = true
                 }
                 if !stdinBuf.isEmpty && !toSock.isFull {
@@ -799,13 +839,17 @@ private func runBridgeMode(sockPath: String) -> Never {
                 }
             }
             if !sockEOF && (sockRev & Int16(POLLIN)) != 0 {
-                while !toStdout.isControlFull && !gotSuperseded {
+                var sockReadBytes = 0
+                var sockReadIters = 0
+                while !toStdout.isControlFull && !gotSuperseded && sockReadBytes < maxBytesPerPollRound && sockReadIters < maxItersPerPollRound {
+                    sockReadIters += 1
                     let n = Darwin.read(sockFD, &chunk, chunk.count)
                     if n > 0 {
+                        sockReadBytes += n
                         sockBuf.append(contentsOf: chunk[0..<n])
                         drainSockFrames()
                         if toStdout.hasData {
-                            if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
+                            if toStdout.flush(to: STDOUT_FILENO, maxBytes: maxBytesPerPollRound, maxIters: maxItersPerPollRound) == .brokenPipe {
                                 closeAndExit(0)
                             }
                         }
@@ -950,7 +994,7 @@ private func normalizeTernPane(_ raw: String?) -> String? {
     return trimmed
 }
 
-var payload: [String: Any] = ["agent": agent.lowercased(), "event": finalEvent, "session": sessionID]
+var payload: [String: Any] = ["agent": String(agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(32)), "event": finalEvent, "session": sessionID]
 if dryRun { payload["dry_run"] = true }
 if isQuestion { payload["question"] = true }
 if let sr = simRoute { payload["sim_route"] = sr }
