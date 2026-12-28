@@ -2217,8 +2217,10 @@ def check_control_channel_and_bridge() -> None:
 
                 # Stop reading on c_slow and flood 160 Tern-governed events (~3.6 KB prime-sized UTF-8 frames)
                 # to guarantee UDS kernel buffer saturation (EAGAIN), partial writes, & bounded mirror overflow (> 64 frames).
-                flood_pad = "あ" * 1157  # 3471 UTF-8 bytes (non-power-of-two) per mirror_event
-                total_flood = 160
+                # 9450 UTF-8 bytes (~9.7 KiB total JSONL frame < 16 KiB limit, strictly > 8 KiB macOS AF_UNIX default
+                # send buffer) guarantees deterministic partial writes (0 < n < len) whenever non-blocking flush runs.
+                flood_pad = "あ" * 3150
+                total_flood = 90
                 for i in range(total_flood):
                     c_slow.send_json({
                         "op": "emit",
