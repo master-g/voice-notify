@@ -31,6 +31,7 @@ private func resolveDefaultSockPath() -> String {
     return (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/voice-notify/notify.sock")
 }
 
+var bridgeMode = false
 var agent = "claude"
 var eventOverride: String? = nil
 var emitEmptyJSON = false
@@ -47,6 +48,7 @@ let args = CommandLine.arguments
 var i = 1
 while i < args.count {
     switch args[i] {
+    case "--bridge": bridgeMode = true
     case "--agent": if i + 1 < args.count { agent = args[i + 1]; i += 1 }
     case "--event": if i + 1 < args.count { eventOverride = args[i + 1]; i += 1 }
     case "--sock": if i + 1 < args.count { sockPath = args[i + 1]; i += 1 }
@@ -365,6 +367,369 @@ private func mapAgyEvent(_ json: [String: Any], allowSubagent: Bool) -> String? 
         }
         return "stop"
     }
+}
+
+// MARK: - Voice Bridge (--bridge)
+
+private var bridgeStopFlag: sig_atomic_t = 0
+
+private func handleBridgeSignal(_ sig: Int32) {
+    bridgeStopFlag = 1
+}
+
+private func exactBridgeInt(_ value: Any?) -> Int? {
+    guard let num = value as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+        return nil
+    }
+    let d = num.doubleValue
+    guard d.isFinite && floor(d) == d && d >= Double(Int.min) && d <= Double(Int.max) else {
+        return nil
+    }
+    return num.intValue
+}
+
+private func bridgeErrorExit(_ code: String, detail: [String: Any] = [:], exitCode: Int32 = 1) -> Never {
+    var obj = detail
+    obj["error"] = code
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+       var str = String(data: data, encoding: .utf8) {
+        str.append("\n")
+        fputs(str, stderr)
+    } else {
+        fputs("{\"error\":\"\(code)\"}\n", stderr)
+    }
+    exit(exitCode)
+}
+
+private func validateBridgeSocket(path: String) {
+    var st = stat()
+    guard lstat(path, &st) == 0 else {
+        let err = errno
+        bridgeErrorExit(err == ENOENT ? "socket_not_found" : "socket_stat_failed", detail: ["path": path, "errno": Int(err)])
+    }
+    guard (st.st_mode & S_IFMT) == S_IFSOCK else {
+        bridgeErrorExit("not_a_socket", detail: ["path": path])
+    }
+    guard st.st_uid == getuid() else {
+        bridgeErrorExit("unsafe_socket_owner", detail: ["path": path, "uid": Int(st.st_uid)])
+    }
+    let perms = st.st_mode & 0o777
+    guard perms == 0o600 else {
+        bridgeErrorExit("unsafe_socket_permissions", detail: ["path": path, "mode": String(format: "0o%03o", perms)])
+    }
+}
+
+private func readSingleLineWithDeadline(fd: Int32, maxBytes: Int, deadline: TimeInterval) -> String? {
+    var data = Data()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let remaining = deadline - monotonicNow()
+        if remaining <= 0 { return nil }
+        let pollMs = Int32(min(Double(Int32.max), max(1.0, ceil(remaining * 1000.0))))
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let prc = poll(&pfd, 1, pollMs)
+        if prc < 0 {
+            if errno == EINTR { continue }
+            return nil
+        }
+        if prc == 0 { return nil }
+        let toRead = min(chunk.count, (maxBytes + 1) - data.count)
+        let n = read(fd, &chunk, toRead)
+        if n < 0 {
+            if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+            return nil
+        }
+        if n == 0 { return nil }
+        if let nlIdx = chunk[0..<n].firstIndex(of: 0x0A) {
+            if nlIdx > 0 { data.append(contentsOf: chunk[0..<nlIdx]) }
+            guard data.count <= maxBytes else { return nil }
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        data.append(contentsOf: chunk[0..<n])
+        if data.count > maxBytes { return nil }
+    }
+}
+
+private func probeBridgeProtocol(sockPath: String) {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        bridgeErrorExit("socket_create_failed", detail: ["errno": Int(errno)])
+    }
+    defer { close(fd) }
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+    let deadline = monotonicNow() + 2.0
+    guard connectWithDeadline(fd: fd, path: sockPath, deadline: deadline) else {
+        bridgeErrorExit("connect_failed", detail: ["path": sockPath])
+    }
+    let pingData = "{\"event\":\"ping\"}\n".data(using: .utf8)!
+    guard writeAllWithDeadline(fd: fd, data: pingData, deadline: deadline) else {
+        bridgeErrorExit("probe_write_failed", detail: ["path": sockPath])
+    }
+    guard let line = readSingleLineWithDeadline(fd: fd, maxBytes: 16_384, deadline: deadline),
+          let respData = line.data(using: .utf8),
+          let json = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any],
+          (json["status"] as? String) == "ok" else {
+        bridgeErrorExit("probe_invalid_response", detail: ["path": sockPath])
+    }
+    guard let proto = exactBridgeInt(json["bridge_protocol"]), proto >= 1 else {
+        bridgeErrorExit("daemon_protocol_unsupported", detail: ["path": sockPath], exitCode: 2)
+    }
+}
+
+private enum BridgeFlushStatus {
+    case drained
+    case wouldBlock
+    case brokenPipe
+}
+
+private struct BridgeWriteQueue {
+    var active: Data? = nil
+    var offset: Int = 0
+    var pending: [Data] = []
+    var pendingBytes: Int = 0
+    let maxFrames: Int
+    let maxBytes: Int
+
+    var hasData: Bool { active != nil || !pending.isEmpty }
+    var isFull: Bool { pending.count >= maxFrames || pendingBytes >= maxBytes }
+
+    mutating func enqueue(_ frame: Data) {
+        pending.append(frame)
+        pendingBytes += frame.count
+    }
+
+    mutating func flush(to fd: Int32) -> BridgeFlushStatus {
+        while true {
+            if active == nil {
+                guard !pending.isEmpty else { return .drained }
+                let next = pending.removeFirst()
+                pendingBytes -= next.count
+                active = next
+                offset = 0
+            }
+            guard let frame = active else { return .drained }
+            let remaining = frame.count - offset
+            let n: Int = frame.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.write(fd, base.advanced(by: offset), remaining)
+            }
+            if n > 0 {
+                offset += n
+                if offset >= frame.count {
+                    active = nil
+                    offset = 0
+                }
+                continue
+            } else if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return .wouldBlock }
+                return .brokenPipe
+            } else {
+                return .brokenPipe
+            }
+        }
+    }
+}
+
+private func isLeaseSupersededFrame(_ lineData: Data) -> Bool {
+    guard let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any] else {
+        return false
+    }
+    return (obj["op"] as? String) == "lease_superseded"
+}
+
+private func runBridgeMode(sockPath: String) -> Never {
+    signal(SIGTERM, handleBridgeSignal)
+    signal(SIGINT, handleBridgeSignal)
+
+    validateBridgeSocket(path: sockPath)
+    probeBridgeProtocol(sockPath: sockPath)
+
+    // Re-validate right before opening the long-lived control connection.
+    validateBridgeSocket(path: sockPath)
+    let sockFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard sockFD >= 0 else {
+        bridgeErrorExit("socket_create_failed", detail: ["errno": Int(errno)])
+    }
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(sockFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    guard connectWithDeadline(fd: sockFD, path: sockPath, deadline: monotonicNow() + 2.0) else {
+        close(sockFD)
+        bridgeErrorExit("connect_failed", detail: ["path": sockPath])
+    }
+
+    for fd in [STDIN_FILENO, STDOUT_FILENO, sockFD] {
+        let fl = fcntl(fd, F_GETFL, 0)
+        if fl >= 0 {
+            _ = fcntl(fd, F_SETFL, fl | O_NONBLOCK)
+        }
+    }
+
+    var stdinBuf = Data()
+    var sockBuf = Data()
+    var toSock = BridgeWriteQueue(maxFrames: 128, maxBytes: 256 * 1024)
+    var toStdout = BridgeWriteQueue(maxFrames: 128, maxBytes: 512 * 1024)
+    var sockEOF = false
+    var gotSuperseded = false
+    var drainDeadline: TimeInterval? = nil
+    var chunk = [UInt8](repeating: 0, count: 8192)
+
+    func closeAndExit(_ code: Int32) -> Never {
+        close(sockFD)
+        exit(code)
+    }
+
+    while bridgeStopFlag == 0 {
+        if sockEOF || gotSuperseded {
+            if !toStdout.hasData {
+                closeAndExit(0)
+            }
+            if drainDeadline == nil {
+                drainDeadline = monotonicNow() + 0.25
+            } else if monotonicNow() >= drainDeadline! {
+                closeAndExit(0)
+            }
+        }
+
+        // Always monitor STDIN_FILENO even when STDOUT_FILENO is stalled/backpressured!
+        let stdinEvents: Int16 = toSock.isFull ? 0 : Int16(POLLIN)
+        let stdoutEvents: Int16 = toStdout.hasData ? Int16(POLLOUT) : 0
+        var sockEvents: Int16 = 0
+        if !sockEOF {
+            if !gotSuperseded && !toStdout.isFull {
+                sockEvents |= Int16(POLLIN)
+            }
+            if toSock.hasData {
+                sockEvents |= Int16(POLLOUT)
+            }
+        }
+
+        var pfds = [
+            pollfd(fd: STDIN_FILENO, events: stdinEvents, revents: 0),
+            pollfd(fd: STDOUT_FILENO, events: stdoutEvents, revents: 0),
+            pollfd(fd: sockEOF ? -1 : sockFD, events: sockEvents, revents: 0),
+        ]
+
+        let prc = poll(&pfds, nfds_t(pfds.count), 100)
+        if prc < 0 {
+            if errno == EINTR { continue }
+            closeAndExit(1)
+        }
+        if prc == 0 { continue }
+
+        // 1. Prioritize STDIN_FILENO so stdin EOF/POLLHUP closes sockFD immediately even during stdout backpressure.
+        let inRev = pfds[0].revents
+        if (inRev & Int16(POLLNVAL)) != 0 {
+            closeAndExit(0)
+        }
+        if (inRev & Int16(POLLIN)) != 0 {
+            while !toSock.isFull {
+                let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+                if n > 0 {
+                    stdinBuf.append(contentsOf: chunk[0..<n])
+                    while let nlIdx = stdinBuf.firstIndex(of: 0x0A) {
+                        if nlIdx - stdinBuf.startIndex > 16_384 {
+                            closeAndExit(1)
+                        }
+                        let frame = Data(stdinBuf[stdinBuf.startIndex...nlIdx])
+                        stdinBuf.removeSubrange(stdinBuf.startIndex...nlIdx)
+                        toSock.enqueue(frame)
+                    }
+                    if stdinBuf.count > 16_384 {
+                        closeAndExit(1)
+                    }
+                    if !sockEOF && toSock.hasData {
+                        if toSock.flush(to: sockFD) == .brokenPipe {
+                            sockEOF = true
+                        }
+                    }
+                } else if n == 0 {
+                    closeAndExit(0)
+                } else {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK { break }
+                    closeAndExit(0)
+                }
+            }
+        }
+        if (inRev & Int16(POLLHUP | POLLERR)) != 0 && (inRev & Int16(POLLIN)) == 0 {
+            closeAndExit(0)
+        }
+
+        // 2. Drain queued complete frames to STDOUT_FILENO without splitting active frames.
+        let outRev = pfds[1].revents
+        if (outRev & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            closeAndExit(0)
+        }
+        if (outRev & Int16(POLLOUT)) != 0 {
+            if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
+                closeAndExit(0)
+            }
+        }
+
+        // 3. Multiplex sockFD write & read.
+        if !sockEOF {
+            let sockRev = pfds[2].revents
+            if (sockRev & Int16(POLLOUT)) != 0 {
+                if toSock.flush(to: sockFD) == .brokenPipe {
+                    sockEOF = true
+                }
+            }
+            if !sockEOF && (sockRev & Int16(POLLIN)) != 0 {
+                while !toStdout.isFull && !gotSuperseded {
+                    let n = Darwin.read(sockFD, &chunk, chunk.count)
+                    if n > 0 {
+                        sockBuf.append(contentsOf: chunk[0..<n])
+                        while let nlIdx = sockBuf.firstIndex(of: 0x0A) {
+                            if nlIdx - sockBuf.startIndex > 65_536 {
+                                sockEOF = true
+                                break
+                            }
+                            let linePayload = Data(sockBuf[sockBuf.startIndex..<nlIdx])
+                            let frame = Data(sockBuf[sockBuf.startIndex...nlIdx])
+                            sockBuf.removeSubrange(sockBuf.startIndex...nlIdx)
+                            if isLeaseSupersededFrame(linePayload) {
+                                gotSuperseded = true
+                            }
+                            toStdout.enqueue(frame)
+                        }
+                        if sockBuf.count > 65_536 {
+                            sockEOF = true
+                            break
+                        }
+                        if toStdout.hasData {
+                            if toStdout.flush(to: STDOUT_FILENO) == .brokenPipe {
+                                closeAndExit(0)
+                            }
+                        }
+                    } else if n == 0 {
+                        sockEOF = true
+                        break
+                    } else {
+                        let err = errno
+                        if err == EINTR { continue }
+                        if err == EAGAIN || err == EWOULDBLOCK { break }
+                        sockEOF = true
+                        break
+                    }
+                }
+            }
+            if !sockEOF && (sockRev & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 && (sockRev & Int16(POLLIN)) == 0 {
+                sockEOF = true
+            }
+        }
+    }
+
+    closeAndExit(0)
+}
+
+if bridgeMode {
+    runBridgeMode(sockPath: sockPath)
 }
 
 // Fast check: if SSD isn't mounted or socket missing, exit silently immediately.

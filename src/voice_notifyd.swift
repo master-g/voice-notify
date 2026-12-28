@@ -394,7 +394,7 @@ private func configureSocketSafety(_ fd: Int32, timeoutSec: TimeInterval) -> Boo
 }
 
 private enum ReadLineResult {
-    case line(String)
+    case line(String, Data)
     case tooLarge
     case incomplete
     case timeout
@@ -439,10 +439,11 @@ private func readLineWithDeadline(fd: Int32, maxBytes: Int, deadline: TimeInterv
             if data.count > maxBytes {
                 return .tooLarge
             }
+            let leftover = (nlIdx + 1 < n) ? Data(chunk[(nlIdx + 1)..<n]) : Data()
             guard let line = String(data: data, encoding: .utf8) else {
                 return .ioError
             }
-            return .line(line.trimmingCharacters(in: .whitespacesAndNewlines))
+            return .line(line.trimmingCharacters(in: .whitespacesAndNewlines), leftover)
         }
 
         data.append(contentsOf: chunk[0..<n])
@@ -560,14 +561,21 @@ struct RuntimeClip {
 }
 
 struct QueuedEvent {
+    let eventId: String
+    let source: String
     let agent: String
     let event: String
     let session: String
+    let ternPane: String?
+    let commandName: String?
+    let tookMs: Int?
+    let exitStatus: Int?
     let dedupKey: String
     let genericDedupKey: String?
     let priority: Int
     let project: String?
     let tool: String?
+    let dedupTool: String?
     let text: String?
     let enqueuedAt: TimeInterval
     let simulatedRoute: String?
@@ -601,6 +609,488 @@ let maxConcurrentConns = 32
 let maxLogBytes: UInt64 = 5 * 1024 * 1024
 let sockProbeIntervalSec = 2.0
 let sockProbeMaxFailures = 3
+let bridgeProtocolVersion = 1
+let defaultLeaseTTLSec: TimeInterval = 75.0
+let maxControlSessions = 8
+let maxMirrorQueueItems = 64
+let maxMirrorQueueBytes = 256 * 1024
+let maxControlQueueFrames = 256
+let maxTernPaneID: UInt64 = 9_007_199_254_740_991
+let requiredTernPools = [
+    "tern:command_failed",
+    "tern:command_finished",
+    "tern:error",
+    "tern:needs_input",
+    "tern:permission_prompt",
+    "tern:stop",
+]
+let knownControlOps: Set<String> = [
+    "lease_open",
+    "lease_update",
+    "heartbeat",
+    "emit",
+    "pane_lifecycle",
+    "ping_route",
+]
+
+private func exactInt(_ value: Any?) -> Int? {
+    guard let num = value as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID() else {
+        return nil
+    }
+    let d = num.doubleValue
+    guard d.isFinite && floor(d) == d && d >= Double(Int.min) && d <= Double(Int.max) else {
+        return nil
+    }
+    return num.intValue
+}
+
+private func exactBool(_ value: Any?) -> Bool? {
+    guard let num = value as? NSNumber,
+          CFGetTypeID(num) == CFBooleanGetTypeID() else {
+        return nil
+    }
+    return num.boolValue
+}
+
+private func normalizeTernPane(_ raw: Any?) -> String? {
+    guard let s = raw as? String else { return nil }
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          trimmed.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+          let val = UInt64(trimmed),
+          val <= maxTernPaneID else {
+        return nil
+    }
+    return String(val)
+}
+
+private func encodeJSONLine(_ obj: [String: Any]) -> Data? {
+    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return nil }
+    var out = data
+    out.append(0x0A)
+    return out
+}
+
+// MARK: - Control Channel & Lease Session
+
+enum SpeakPolicyMode: String {
+    case always = "always"
+    case unfocusedPane = "unfocused_pane"
+    case backgroundOnly = "background_only"
+}
+
+struct SpeakPolicy {
+    var mode: SpeakPolicyMode = .always
+    var muted: Bool = false
+    var highPriorityPassthrough: Bool = true
+}
+
+struct LeaseState {
+    let sessionId: UInt64
+    let client: String
+    let connId: String
+    let epoch: Int
+    let appBundleId: String
+    var policy: SpeakPolicy
+    var windowCount: Int
+    var focusedPane: String?
+    var lastHeartbeatAt: TimeInterval
+}
+
+struct LeaseOpenRequest {
+    let client: String
+    let connId: String
+    let epoch: Int
+    let appBundleId: String
+    let policy: SpeakPolicy
+    let windowCount: Int
+    let focusedPane: String?
+}
+
+private enum LeaseOpenParseResult {
+    case valid(LeaseOpenRequest)
+    case reject(String)
+}
+
+private func parsePolicyObject(_ raw: Any?, base: SpeakPolicy) -> SpeakPolicy? {
+    guard let raw = raw else { return base }
+    guard let dict = raw as? [String: Any] else { return nil }
+    var out = base
+    if let modeRaw = dict["mode"] {
+        guard let modeStr = modeRaw as? String, let parsed = SpeakPolicyMode(rawValue: modeStr) else {
+            return nil
+        }
+        out.mode = parsed
+    }
+    if let mutedRaw = dict["muted"] {
+        guard let b = exactBool(mutedRaw) else { return nil }
+        out.muted = b
+    }
+    if let hiRaw = dict["high_priority_passthrough"] {
+        guard let b = exactBool(hiRaw) else { return nil }
+        out.highPriorityPassthrough = b
+    }
+    return out
+}
+
+/// Manages a single long-lived control-channel UDS connection strictly on `controlQueue`.
+/// Owns `fd` exclusively and closes it exactly once only after all DispatchSource cancel handlers finish.
+final class LeaseSession {
+    let id: UInt64
+    let fd: Int32
+    let client: String
+    let connId: String
+    let epoch: Int
+
+    private let queue: DispatchQueue
+    private var readSource: DispatchSourceRead?
+    private var writeSource: DispatchSourceWrite?
+    private var ttlTimer: DispatchSourceTimer?
+    private var drainTimer: DispatchSourceTimer?
+    private var readSourceSuspended = true
+    private var writeSourceSuspended = true
+    private var remainingCancelHandlers = 0
+    private var fdClosed = false
+    private var closing = false
+    private var closeAfterDrain = false
+
+    private var readBuf = Data()
+    private var activeFrame: Data? = nil
+    private var activeOffset: Int = 0
+    private var controlFrames: [Data] = []
+    private var mirrorFrames: [Data] = []
+    private var mirrorBytes: Int = 0
+    private(set) var droppedMirrorFrames: Int = 0
+
+    var onFrame: ((LeaseSession, String) -> Void)?
+    var onDisconnect: ((LeaseSession, String) -> Void)?
+    var onTTLTimeout: ((LeaseSession) -> Void)?
+    var onFullyClosed: ((LeaseSession) -> Void)?
+
+    init(id: UInt64, fd: Int32, client: String, connId: String, epoch: Int, queue: DispatchQueue) {
+        self.id = id
+        self.fd = fd
+        self.client = client
+        self.connId = connId
+        self.epoch = epoch
+        self.queue = queue
+    }
+
+    func start(initialLeftover: Data, ttlSec: TimeInterval) {
+        let origFlags = fcntl(fd, F_GETFL, 0)
+        if origFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+        }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
+        self.readSource = rs
+        self.writeSource = ws
+        self.readSourceSuspended = true
+        self.writeSourceSuspended = true
+        self.remainingCancelHandlers = 2
+
+        let handleSourceCancelled: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.remainingCancelHandlers -= 1
+            if self.remainingCancelHandlers == 0 {
+                if !self.fdClosed {
+                    self.fdClosed = true
+                    Darwin.close(self.fd)
+                }
+                self.readSource = nil
+                self.writeSource = nil
+                let cb = self.onFullyClosed
+                self.onFrame = nil
+                self.onDisconnect = nil
+                self.onTTLTimeout = nil
+                self.onFullyClosed = nil
+                cb?(self)
+            }
+        }
+
+        rs.setCancelHandler(handler: handleSourceCancelled)
+        ws.setCancelHandler(handler: handleSourceCancelled)
+        rs.setEventHandler { [weak self] in self?.handleReadable() }
+        ws.setEventHandler { [weak self] in self?.flushWrites() }
+
+        resetTTL(ttlSec)
+
+        if !initialLeftover.isEmpty {
+            ingestBytes(initialLeftover)
+        }
+
+        if !closing && !closeAfterDrain {
+            if readSourceSuspended {
+                rs.resume()
+                readSourceSuspended = false
+            }
+        }
+        flushWrites()
+    }
+
+    func resetTTL(_ ttlSec: TimeInterval) {
+        guard !closing && !closeAfterDrain else { return }
+        ttlTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let ms = max(10, Int((ttlSec * 1000.0).rounded()))
+        timer.schedule(deadline: .now() + .milliseconds(ms))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, !self.closing else { return }
+            self.onTTLTimeout?(self)
+        }
+        ttlTimer = timer
+        timer.resume()
+    }
+
+    func enqueueControl(_ frame: Data, closeAfter: Bool = false) {
+        guard !closing else { return }
+        if controlFrames.count >= maxControlQueueFrames {
+            onDisconnect?(self, "control_queue_overflow")
+            closeNow()
+            return
+        }
+        controlFrames.append(frame)
+        if closeAfter {
+            closeAfterDrain = true
+            ttlTimer?.cancel()
+            ttlTimer = nil
+            // Drop unstarted mirror frames when closing, preserving any in-flight activeFrame intact.
+            mirrorFrames.removeAll(keepingCapacity: false)
+            mirrorBytes = 0
+            armDrainGraceTimer()
+        }
+        flushWrites()
+    }
+
+    func enqueueMirror(_ frame: Data) {
+        guard !closing && !closeAfterDrain else { return }
+        guard frame.count <= maxMirrorQueueBytes else {
+            droppedMirrorFrames += 1
+            return
+        }
+        while mirrorFrames.count >= maxMirrorQueueItems || (mirrorBytes + frame.count > maxMirrorQueueBytes && !mirrorFrames.isEmpty) {
+            let dropped = mirrorFrames.removeFirst()
+            mirrorBytes -= dropped.count
+            droppedMirrorFrames += 1
+        }
+        mirrorFrames.append(frame)
+        mirrorBytes += frame.count
+        flushWrites()
+    }
+
+    func supersedeAndClose(frame: Data) {
+        guard !closing else { return }
+        ttlTimer?.cancel()
+        ttlTimer = nil
+        closeAfterDrain = true
+        if !readSourceSuspended, let rs = readSource {
+            rs.suspend()
+            readSourceSuspended = true
+        }
+        // Clear unstarted mirror frames; never corrupt activeFrame if one is partially written.
+        mirrorFrames.removeAll(keepingCapacity: false)
+        mirrorBytes = 0
+        controlFrames.append(frame)
+        armDrainGraceTimer()
+        flushWrites()
+    }
+
+    private func armDrainGraceTimer() {
+        drainTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(80))
+        timer.setEventHandler { [weak self] in
+            self?.closeNow()
+        }
+        drainTimer = timer
+        timer.resume()
+    }
+
+    func closeNow() {
+        guard !closing else { return }
+        closing = true
+        ttlTimer?.cancel()
+        ttlTimer = nil
+        drainTimer?.cancel()
+        drainTimer = nil
+
+        if remainingCancelHandlers == 0 {
+            if !fdClosed {
+                fdClosed = true
+                Darwin.close(fd)
+            }
+            let cb = onFullyClosed
+            onFrame = nil
+            onDisconnect = nil
+            onTTLTimeout = nil
+            onFullyClosed = nil
+            cb?(self)
+            return
+        }
+
+        if let rs = readSource {
+            if readSourceSuspended {
+                rs.resume()
+                readSourceSuspended = false
+            }
+            rs.cancel()
+        }
+        if let ws = writeSource {
+            if writeSourceSuspended {
+                ws.resume()
+                writeSourceSuspended = false
+            }
+            ws.cancel()
+        }
+    }
+
+    private func handleReadable() {
+        guard !closing && !closeAfterDrain else { return }
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while !closing && !closeAfterDrain {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                ingestBytes(Data(chunk[0..<n]))
+            } else if n == 0 {
+                onDisconnect?(self, "eof")
+                closeNow()
+                return
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return }
+                onDisconnect?(self, "read_error:\(err)")
+                closeNow()
+                return
+            }
+        }
+    }
+
+    private func ingestBytes(_ bytes: Data) {
+        guard !bytes.isEmpty else { return }
+        readBuf.append(bytes)
+        while !closing && !closeAfterDrain {
+            guard let nlIdx = readBuf.firstIndex(of: 0x0A) else {
+                if readBuf.count > maxReqBytes {
+                    if let errFrame = "{\"status\":\"frame_too_large\"}\n".data(using: .utf8) {
+                        enqueueControl(errFrame, closeAfter: true)
+                    } else {
+                        closeNow()
+                    }
+                    onDisconnect?(self, "frame_too_large")
+                }
+                return
+            }
+            let lineLen = nlIdx - readBuf.startIndex
+            if lineLen > maxReqBytes {
+                if let errFrame = "{\"status\":\"frame_too_large\"}\n".data(using: .utf8) {
+                    enqueueControl(errFrame, closeAfter: true)
+                } else {
+                    closeNow()
+                }
+                onDisconnect?(self, "frame_too_large")
+                return
+            }
+            let frameData = Data(readBuf[readBuf.startIndex..<nlIdx])
+            readBuf.removeSubrange(readBuf.startIndex...nlIdx)
+            guard let line = String(data: frameData, encoding: .utf8) else {
+                if let errFrame = "{\"status\":\"bad_frame\"}\n".data(using: .utf8) {
+                    enqueueControl(errFrame, closeAfter: true)
+                } else {
+                    closeNow()
+                }
+                onDisconnect?(self, "bad_utf8")
+                return
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                onFrame?(self, trimmed)
+            }
+        }
+    }
+
+    private func flushWrites() {
+        while !closing {
+            if activeFrame == nil {
+                if !controlFrames.isEmpty {
+                    activeFrame = controlFrames.removeFirst()
+                    activeOffset = 0
+                } else if !mirrorFrames.isEmpty {
+                    let next = mirrorFrames.removeFirst()
+                    mirrorBytes -= next.count
+                    activeFrame = next
+                    activeOffset = 0
+                } else {
+                    if !writeSourceSuspended, let ws = writeSource {
+                        ws.suspend()
+                        writeSourceSuspended = true
+                    }
+                    if closeAfterDrain {
+                        closeNow()
+                    }
+                    return
+                }
+            }
+
+            guard let frame = activeFrame else { return }
+            let remaining = frame.count - activeOffset
+            let written: Int = frame.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.write(fd, base.advanced(by: activeOffset), remaining)
+            }
+            if written > 0 {
+                activeOffset += written
+                if activeOffset >= frame.count {
+                    activeFrame = nil
+                    activeOffset = 0
+                }
+                continue
+            } else if written < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    if writeSourceSuspended, let ws = writeSource {
+                        ws.resume()
+                        writeSourceSuspended = false
+                    }
+                    return
+                }
+                onDisconnect?(self, "write_error:\(err)")
+                closeNow()
+                return
+            } else {
+                onDisconnect?(self, "write_zero")
+                closeNow()
+                return
+            }
+        }
+    }
+}
+
+private func hasSimFields(_ json: [String: Any]) -> Bool {
+    if let v = json["sim_route"] {
+        if let s = v as? String {
+            if !s.isEmpty { return true }
+        } else if !(v is NSNull) {
+            return true
+        }
+    }
+    if let v = json["sim_route_post"] {
+        if let s = v as? String {
+            if !s.isEmpty { return true }
+        } else if !(v is NSNull) {
+            return true
+        }
+    }
+    if json["sim_frontmost"] != nil {
+        return true
+    }
+    return false
+}
 
 private func eventPriority(_ event: String) -> Int {
     switch event {
@@ -627,6 +1117,8 @@ final class VoiceNotifyDaemon {
     let ttsTimeoutSec: TimeInterval
     let useTTS: Bool
     let allowSimRoute: Bool
+    let dryRunAll: Bool
+    let leaseTTLSec: TimeInterval
     let requireHeadphones: Bool
     let manifestPath: String
     let logPath: String
@@ -653,6 +1145,8 @@ final class VoiceNotifyDaemon {
         ttsTimeoutSec: TimeInterval,
         useTTS: Bool,
         allowSimRoute: Bool,
+        dryRunAll: Bool = false,
+        leaseTTLSec: TimeInterval = defaultLeaseTTLSec,
         requireHeadphones: Bool = false
     ) {
         self.baseDir = baseDir
@@ -662,15 +1156,25 @@ final class VoiceNotifyDaemon {
         self.ttsTimeoutSec = ttsTimeoutSec
         self.useTTS = useTTS
         self.allowSimRoute = allowSimRoute
+        self.dryRunAll = dryRunAll
+        self.leaseTTLSec = leaseTTLSec
         self.requireHeadphones = requireHeadphones
         self.manifestPath = "\(baseDir)/cache/manifest.json"
         self.logPath = "\(baseDir)/logs/daemon.jsonl"
     }
 
     private let logQueue = DispatchQueue(label: "voice-notifyd.log", qos: .utility)
+    private let controlQueue = DispatchQueue(label: "voice-notifyd.control", qos: .userInitiated)
     private let logLock = NSLock()
     private let cleanupLock = NSLock()
     private let isoFormatter = ISO8601DateFormatter()
+
+    // Protected by `cond` (single arbitration lock):
+    private var nextLeaseSessionID: UInt64 = 1
+    private var activeLeases: [String: LeaseState] = [:]
+    private var activeSessionsByClient: [String: LeaseSession] = [:]
+    // Accessed strictly on `controlQueue`:
+    private var controlSessions: [UInt64: LeaseSession] = [:]
 
     func logAsync(_ fields: [String: Any]) {
         logQueue.async { [weak self] in self?.log(fields) }
@@ -918,7 +1422,7 @@ final class VoiceNotifyDaemon {
         let readRes = readLineWithDeadline(fd: fd, maxBytes: maxTTSRespBytes, deadline: deadline)
         let line: String
         switch readRes {
-        case .line(let l):
+        case .line(let l, _):
             line = l
         case .timeout:
             log(["action": "tts_timeout_or_bad_response", "agent": item.agent, "ev": item.event, "reason": "timeout"])
@@ -963,14 +1467,494 @@ final class VoiceNotifyDaemon {
         }
     }
 
-    func handleRequest(_ raw: String) -> String {
+    private func ternPoolsSnapshotLocked() -> (ready: Bool, available: [String]) {
+        var available: [String] = []
+        for pool in requiredTernPools {
+            if let list = manifestPools[pool], !list.isEmpty {
+                available.append(pool)
+            }
+        }
+        return (available.count == requiredTernPools.count, available)
+    }
+
+    func hasActiveLease() -> Bool {
+        cond.lock()
+        let active = !activeLeases.isEmpty
+        cond.unlock()
+        return active
+    }
+
+    private func routeSnapshotDict(_ v: RouteVerdict) -> [String: Any] {
+        return [
+            "allowed": v.allowed,
+            "reason": v.reason,
+            "output": v.output.name,
+            "transport": v.output.transport,
+            "mic_busy": v.input.micState.isBusy,
+            "mic_state": v.input.micState.label,
+            "require_headphones": requireHeadphones,
+        ]
+    }
+
+    private func manifestStatusSnapshot() -> (clips: Int, pools: Int, ternReady: Bool, ternAvailable: [String]) {
+        loadManifestIfNeeded(force: false)
+        lock.lock()
+        let clips = manifestClipCount
+        let pools = manifestPools.count
+        let (ternReady, ternAvailable) = ternPoolsSnapshotLocked()
+        lock.unlock()
+        return (clips, pools, ternReady, ternAvailable)
+    }
+
+    private func tryParseLeaseOpen(_ raw: String) -> LeaseOpenParseResult? {
+        guard let data = raw.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              (json["op"] as? String) == "lease_open" else {
+            return nil
+        }
+        if hasSimFields(json) && !allowSimRoute {
+            logAsync(["action": "sim_route_rejected", "op": "lease_open"])
+            return .reject("{\"status\":\"sim_route_disabled\"}\n")
+        }
+        guard exactInt(json["protocol"]) == bridgeProtocolVersion else {
+            return .reject("{\"status\":\"protocol_error\"}\n")
+        }
+        guard let clientRaw = json["client"] as? String else {
+            return .reject("{\"status\":\"protocol_error\"}\n")
+        }
+        let client = clientRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !client.isEmpty else {
+            return .reject("{\"status\":\"protocol_error\"}\n")
+        }
+        let connId: String
+        if let cid = json["conn_id"] as? String, !cid.isEmpty {
+            connId = cid
+        } else {
+            connId = UUID().uuidString
+        }
+        let epoch: Int
+        if let epRaw = json["epoch"] {
+            guard let ep = exactInt(epRaw) else { return .reject("{\"status\":\"protocol_error\"}\n") }
+            epoch = ep
+        } else {
+            epoch = 0
+        }
+        let appBundleId = (json["app_bundle_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "so.stencil.tern"
+        guard let policy = parsePolicyObject(json["policy"], base: SpeakPolicy()) else {
+            return .reject("{\"status\":\"protocol_error\"}\n")
+        }
+        let windowCount: Int
+        if let wcRaw = json["window_count"] {
+            guard let wc = exactInt(wcRaw), wc >= 0 else { return .reject("{\"status\":\"protocol_error\"}\n") }
+            windowCount = wc
+        } else {
+            windowCount = 1
+        }
+        let focusedPane: String?
+        if let actionRaw = json["focused_pane_action"] {
+            guard let action = actionRaw as? String else { return .reject("{\"status\":\"protocol_error\"}\n") }
+            switch action {
+            case "clear":
+                focusedPane = nil
+            case "set":
+                focusedPane = normalizeTernPane(json["focused_pane"])
+            case "keep":
+                focusedPane = nil
+            default:
+                return .reject("{\"status\":\"protocol_error\"}\n")
+            }
+        } else if json["focused_pane"] != nil {
+            focusedPane = normalizeTernPane(json["focused_pane"])
+        } else {
+            focusedPane = nil
+        }
+
+        return .valid(LeaseOpenRequest(
+            client: client,
+            connId: connId,
+            epoch: epoch,
+            appBundleId: appBundleId,
+            policy: policy,
+            windowCount: windowCount,
+            focusedPane: focusedPane
+        ))
+    }
+
+    /// Exclusively takes ownership of `fd` if returning `true`.
+    /// Atomically swaps `activeLeases[client]` under `cond` before dispatching non-blocking I/O onto `controlQueue`.
+    private func acceptLease(fd: Int32, openReq: LeaseOpenRequest, leftover: Data) -> Bool {
+        cond.lock()
+        guard running else {
+            cond.unlock()
+            return false
+        }
+        let existing = activeSessionsByClient[openReq.client]
+        if existing == nil && activeLeases.count >= maxControlSessions {
+            cond.unlock()
+            return false
+        }
+        let sessionId = nextLeaseSessionID
+        nextLeaseSessionID += 1
+        let now = monotonicNow()
+        let leaseState = LeaseState(
+            sessionId: sessionId,
+            client: openReq.client,
+            connId: openReq.connId,
+            epoch: openReq.epoch,
+            appBundleId: openReq.appBundleId,
+            policy: openReq.policy,
+            windowCount: openReq.windowCount,
+            focusedPane: openReq.focusedPane,
+            lastHeartbeatAt: now
+        )
+        let session = LeaseSession(
+            id: sessionId,
+            fd: fd,
+            client: openReq.client,
+            connId: openReq.connId,
+            epoch: openReq.epoch,
+            queue: controlQueue
+        )
+        activeLeases[openReq.client] = leaseState
+        activeSessionsByClient[openReq.client] = session
+        cond.unlock()
+
+        logAsync([
+            "event": "lease_opened",
+            "client": openReq.client,
+            "conn_id": openReq.connId,
+            "epoch": openReq.epoch,
+            "session_id": sessionId,
+            "window_count": openReq.windowCount,
+            "policy_mode": openReq.policy.mode.rawValue,
+            "muted": openReq.policy.muted,
+            "superseded_prev": existing != nil,
+        ])
+
+        controlQueue.async { [weak self] in
+            guard let self = self else {
+                Darwin.close(fd)
+                return
+            }
+
+            // Configure and register the new session first, then enqueue lease_ack before touching old session.
+            self.controlSessions[session.id] = session
+            session.onFrame = { [weak self] s, line in
+                self?.handleControlFrame(session: s, raw: line)
+            }
+            session.onDisconnect = { [weak self] s, reason in
+                self?.revokeLeaseIfCurrent(session: s, reason: reason)
+            }
+            session.onTTLTimeout = { [weak self] s in
+                self?.revokeLeaseIfCurrent(session: s, reason: "ttl_expired")
+                s.closeNow()
+            }
+            session.onFullyClosed = { [weak self] s in
+                self?.controlSessions.removeValue(forKey: s.id)
+            }
+
+            let v = checkRoute(requireHeadphones: self.requireHeadphones)
+            let ms = self.manifestStatusSnapshot()
+            let ackObj: [String: Any] = [
+                "op": "lease_ack",
+                "status": "ok",
+                "protocol": bridgeProtocolVersion,
+                "conn_id": session.connId,
+                "epoch": session.epoch,
+                "route": self.routeSnapshotDict(v),
+                "tern_pools_ready": ms.ternReady,
+                "tern_pools_available": ms.ternAvailable,
+                "clips": ms.clips,
+                "pools": ms.pools,
+            ]
+            if let ackData = encodeJSONLine(ackObj) {
+                session.enqueueControl(ackData)
+            }
+
+            // Start new session (drains leftover bytes before enabling DispatchSourceRead).
+            session.start(initialLeftover: leftover, ttlSec: self.leaseTTLSec)
+
+            // Best-effort non-blocking supersede notification & cancel/close of old session without blocking new lease_ack.
+            if let old = existing {
+                self.logAsync([
+                    "event": "lease_superseded",
+                    "client": old.client,
+                    "old_conn_id": old.connId,
+                    "old_epoch": old.epoch,
+                    "new_conn_id": session.connId,
+                    "new_epoch": session.epoch,
+                ])
+                if let supData = encodeJSONLine(["op": "lease_superseded", "conn_id": old.connId]) {
+                    old.supersedeAndClose(frame: supData)
+                } else {
+                    old.closeNow()
+                }
+            }
+        }
+        return true
+    }
+
+    private func revokeLeaseIfCurrent(session: LeaseSession, reason: String) {
+        cond.lock()
+        let isCurrent = activeLeases[session.client]?.sessionId == session.id
+        if isCurrent {
+            activeLeases.removeValue(forKey: session.client)
+            if activeSessionsByClient[session.client]?.id == session.id {
+                activeSessionsByClient.removeValue(forKey: session.client)
+            }
+        }
+        cond.unlock()
+        if isCurrent {
+            logAsync([
+                "event": reason == "ttl_expired" ? "lease_expired" : "lease_closed",
+                "client": session.client,
+                "conn_id": session.connId,
+                "epoch": session.epoch,
+                "session_id": session.id,
+                "reason": reason,
+            ])
+        }
+    }
+
+    private func closeAllControlSessions() {
+        cond.lock()
+        activeLeases.removeAll()
+        activeSessionsByClient.removeAll()
+        cond.unlock()
+        controlQueue.async { [weak self] in
+            guard let self = self else { return }
+            let list = Array(self.controlSessions.values)
+            for s in list {
+                s.closeNow()
+            }
+        }
+    }
+
+    private func handleControlFrame(session: LeaseSession, raw: String) {
         guard let data = raw.data(using: .utf8),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return "{\"status\":\"bad_json\"}\n"
+            if let d = "{\"status\":\"bad_json\"}\n".data(using: .utf8) {
+                session.enqueueControl(d, closeAfter: true)
+            } else {
+                session.closeNow()
+            }
+            revokeLeaseIfCurrent(session: session, reason: "bad_json")
+            return
         }
+
+        guard let op = json["op"] as? String else {
+            if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
+                session.enqueueControl(d, closeAfter: true)
+            } else {
+                session.closeNow()
+            }
+            revokeLeaseIfCurrent(session: session, reason: "protocol_error")
+            return
+        }
+
+        if hasSimFields(json) && !allowSimRoute {
+            logAsync(["action": "sim_route_rejected", "op": op, "conn_id": session.connId])
+            var errObj: [String: Any] = ["op": "error", "status": "sim_route_disabled", "reason": "sim_route_disabled"]
+            if let eid = json["event_id"] as? String, !eid.isEmpty {
+                errObj["event_id"] = eid
+            }
+            if let d = encodeJSONLine(errObj) {
+                session.enqueueControl(d)
+            }
+            return
+        }
+
+        // Verify this session is still the authoritative generation for its client.
+        cond.lock()
+        let currentLease = activeLeases[session.client]
+        let isCurrent = currentLease?.sessionId == session.id
+        cond.unlock()
+        if !isCurrent {
+            // Stale superseded generation: never mutate active lease state.
+            return
+        }
+
+        switch op {
+        case "lease_update":
+            cond.lock()
+            guard var lease = activeLeases[session.client], lease.sessionId == session.id else {
+                cond.unlock()
+                return
+            }
+            if let polRaw = json["policy"] {
+                guard let updatedPol = parsePolicyObject(polRaw, base: lease.policy) else {
+                    cond.unlock()
+                    if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
+                        session.enqueueControl(d, closeAfter: true)
+                    }
+                    revokeLeaseIfCurrent(session: session, reason: "bad_policy")
+                    return
+                }
+                lease.policy = updatedPol
+            }
+            if let wcRaw = json["window_count"], let wc = exactInt(wcRaw), wc >= 0 {
+                lease.windowCount = wc
+            }
+            let action = (json["focused_pane_action"] as? String) ?? "keep"
+            switch action {
+            case "clear":
+                lease.focusedPane = nil
+            case "set":
+                lease.focusedPane = normalizeTernPane(json["focused_pane"])
+            case "keep":
+                break
+            default:
+                cond.unlock()
+                if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
+                    session.enqueueControl(d, closeAfter: true)
+                }
+                revokeLeaseIfCurrent(session: session, reason: "bad_focused_pane_action")
+                return
+            }
+            activeLeases[session.client] = lease
+            let snap = lease
+            cond.unlock()
+
+            var logObj: [String: Any] = [
+                "event": "lease_updated",
+                "client": snap.client,
+                "conn_id": snap.connId,
+                "epoch": snap.epoch,
+                "window_count": snap.windowCount,
+                "policy_mode": snap.policy.mode.rawValue,
+                "muted": snap.policy.muted,
+                "high_priority_passthrough": snap.policy.highPriorityPassthrough,
+            ]
+            if let fp = snap.focusedPane {
+                logObj["focused_pane"] = fp
+            }
+            logAsync(logObj)
+
+        case "heartbeat":
+            let now = monotonicNow()
+            cond.lock()
+            guard var lease = activeLeases[session.client], lease.sessionId == session.id else {
+                cond.unlock()
+                return
+            }
+            lease.lastHeartbeatAt = now
+            activeLeases[session.client] = lease
+            cond.unlock()
+
+            session.resetTTL(leaseTTLSec)
+            let v = checkRoute(requireHeadphones: requireHeadphones)
+            let ms = manifestStatusSnapshot()
+            let ackObj: [String: Any] = [
+                "op": "heartbeat_ack",
+                "status": "ok",
+                "route": routeSnapshotDict(v),
+                "tern_pools_ready": ms.ternReady,
+                "tern_pools_available": ms.ternAvailable,
+            ]
+            if let d = encodeJSONLine(ackObj) {
+                session.enqueueControl(d)
+            }
+
+        case "ping_route":
+            let v = checkRoute(requireHeadphones: requireHeadphones)
+            let ms = manifestStatusSnapshot()
+            let obj: [String: Any] = [
+                "op": "route_state",
+                "route": routeSnapshotDict(v),
+                "tern_pools_ready": ms.ternReady,
+                "tern_pools_available": ms.ternAvailable,
+                "clips": ms.clips,
+                "pools": ms.pools,
+            ]
+            if let d = encodeJSONLine(obj) {
+                session.enqueueControl(d)
+            }
+
+        case "pane_lifecycle":
+            let pane = normalizeTernPane(json["tern_pane"])
+            let kind = (json["kind"] as? String) ?? ""
+            let gen = exactInt(json["execution_generation"])
+            var logObj: [String: Any] = [
+                "event": "pane_lifecycle",
+                "client": session.client,
+                "conn_id": session.connId,
+                "kind": kind,
+            ]
+            if let p = pane { logObj["tern_pane"] = p }
+            if let g = gen { logObj["execution_generation"] = g }
+            logAsync(logObj)
+
+        case "emit":
+            _ = enqueueFromJSON(json, defaultSource: "tern_native")
+
+        case "lease_open":
+            if let d = "{\"status\":\"protocol_error\"}\n".data(using: .utf8) {
+                session.enqueueControl(d, closeAfter: true)
+            }
+            revokeLeaseIfCurrent(session: session, reason: "duplicate_lease_open")
+
+        default:
+            if let d = "{\"status\":\"bad_op\"}\n".data(using: .utf8) {
+                session.enqueueControl(d, closeAfter: true)
+            }
+            revokeLeaseIfCurrent(session: session, reason: "bad_op")
+        }
+    }
+
+    private func broadcastMirrorEvent(
+        eventId: String,
+        source: String,
+        agent: String,
+        event: String,
+        ternPane: String?,
+        verdict: String,
+        reason: String,
+        commandName: String? = nil,
+        tookMs: Int? = nil,
+        exitStatus: Int? = nil,
+        dedupTool: String? = nil,
+        text: String? = nil
+    ) {
+        // Fast check under cond to skip work when no control leases exist.
+        guard hasActiveLease() else { return }
+        let tsMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        var obj: [String: Any] = [
+            "op": "mirror_event",
+            "event_id": eventId,
+            "ts_ms": tsMs,
+            "source": source,
+            "agent": agent,
+            "event": event,
+            "native_observed": source == "tern_native",
+            "native_notification_class": "none",
+            "verdict": verdict,
+            "reason": reason,
+        ]
+        if let p = ternPane { obj["tern_pane"] = p }
+        if let cn = commandName { obj["command_name"] = cn }
+        if let tm = tookMs { obj["took_ms"] = tm }
+        if let es = exitStatus { obj["exit_status"] = es }
+        if let dt = dedupTool { obj["dedup_tool"] = dt }
+        if let tx = text { obj["text"] = tx }
+
+        controlQueue.async { [weak self] in
+            guard let self = self, !self.controlSessions.isEmpty, let frame = encodeJSONLine(obj) else { return }
+            for session in self.controlSessions.values {
+                session.enqueueMirror(frame)
+            }
+        }
+    }
+
+    private func enqueueFromJSON(_ json: [String: Any], defaultSource: String) -> (status: String, eventId: String) {
+        let eventId = (json["event_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let source = (json["source"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultSource
         let agent = ((json["agent"] as? String) ?? "claude").lowercased()
         let event = ((json["event"] as? String) ?? "notification").lowercased()
         let session = (json["session"] as? String) ?? "default"
+        let ternPane = normalizeTernPane(json["tern_pane"])
+        let commandName = (json["command_name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let tookMs = exactInt(json["took_ms"])
+        let exitStatus = exactInt(json["exit_status"])
         let simRoute = (json["sim_route"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let simRoutePost = (json["sim_route_post"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let requestedDryRun = (json["dry_run"] as? Bool) ?? false
@@ -978,38 +1962,12 @@ final class VoiceNotifyDaemon {
         let tool = json["tool"] as? String
         let text = json["text"] as? String
 
-        if event == "ping" {
-            loadManifestIfNeeded(force: false)
-            let v = checkRoute(requireHeadphones: requireHeadphones)
-            lock.lock()
-            let clipCount = manifestClipCount
-            let poolCount = manifestPools.count
-            lock.unlock()
-            let resp: [String: Any] = [
-                "status": "ok",
-                "output": v.output.name,
-                "transport": v.output.transport,
-                "allowed": v.allowed,
-                "reason": v.reason,
-                "mic_busy": v.input.micState.isBusy,
-                "mic_state": v.input.micState.label,
-                "clips": clipCount,
-                "pools": poolCount,
-                "tts_sock_present": useTTS && access(ttsSockPath, F_OK) == 0,
-                "allow_sim_route": allowSimRoute,
-                "require_headphones": requireHeadphones,
-            ]
-            let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
-            return out + "\n"
+        let hasSim = hasSimFields(json)
+        if hasSim && !allowSimRoute {
+            logAsync(["action": "sim_route_rejected", "event_id": eventId, "agent": agent, "ev": event, "session": session])
+            return ("sim_route_disabled", eventId)
         }
-
-        // H1: Reject simulated routes in production; even with --allow-sim-route, force dryRun = true!
-        let hasSimRoute = (simRoute != nil) || (simRoutePost != nil)
-        if hasSimRoute && !allowSimRoute {
-            logAsync(["action": "sim_route_rejected", "agent": agent, "ev": event, "session": session])
-            return "{\"status\":\"sim_route_disabled\"}\n"
-        }
-        let effectiveDryRun = requestedDryRun || hasSimRoute
+        let effectiveDryRun = dryRunAll || requestedDryRun || hasSim
 
         // Monotonic clock for dedup & TTL; commit dedup ONLY after enqueue succeeds!
         let now = monotonicNow()
@@ -1017,31 +1975,51 @@ final class VoiceNotifyDaemon {
         let dedupTool = (json["dedup_tool"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             ?? tool.flatMap { $0.isEmpty ? nil : $0 }
         let dedupKey = "\(agent)|\(session)|\(event)|\(project ?? "")|\(dedupTool ?? "")|\(text ?? "")"
-        // Claude follows PermissionRequest (has tool_name) with a Notification that has none. Remember a
-        // tool-less key too, so that follow-up counts as a duplicate while distinct tools stay separate.
         let isPermission = event == "permission_prompt" || event == "permission_request"
-        // A question is followed by the same Notification, so it records the key too, but is never matched against it.
-        let isQuestion = event == "needs_input" && (json["question"] as? Bool) ?? false
+        let isQuestion = event == "needs_input" && ((json["question"] as? Bool) ?? false)
         let genericKey: String? = (isPermission && (text ?? "").isEmpty) || isQuestion ? "\(agent)|\(session)|permission" : nil
         let lookupKey = isPermission && (dedupTool ?? "").isEmpty ? (genericKey ?? dedupKey) : dedupKey
         let window = dedupWindow(for: event)
 
+        var evictedVictim: QueuedEvent? = nil
+
         cond.lock()
         if let last = recentKeys[lookupKey], now - last < window {
             cond.unlock()
-            logAsync(["action": "dedup_dropped", "agent": agent, "ev": event, "session": session])
-            return "{\"status\":\"dedup_dropped\"}\n"
+            logAsync(["action": "dedup_dropped", "event_id": eventId, "agent": agent, "ev": event, "session": session])
+            broadcastMirrorEvent(
+                eventId: eventId,
+                source: source,
+                agent: agent,
+                event: event,
+                ternPane: ternPane,
+                verdict: "dedup_dropped",
+                reason: "dedup_window",
+                commandName: commandName,
+                tookMs: tookMs,
+                exitStatus: exitStatus,
+                dedupTool: dedupTool,
+                text: text
+            )
+            return ("dedup_dropped", eventId)
         }
 
         let item = QueuedEvent(
+            eventId: eventId,
+            source: source,
             agent: agent,
             event: event,
             session: session,
+            ternPane: ternPane,
+            commandName: commandName,
+            tookMs: tookMs,
+            exitStatus: exitStatus,
             dedupKey: dedupKey,
             genericDedupKey: genericKey,
             priority: prio,
             project: project,
             tool: tool,
+            dedupTool: dedupTool,
             text: text,
             enqueuedAt: now,
             simulatedRoute: simRoute,
@@ -1057,28 +2035,36 @@ final class VoiceNotifyDaemon {
                 let victim = queue[victimIdx]
                 if item.priority >= victim.priority {
                     queue.remove(at: victimIdx)
-                    // Roll back evicted item's dedup entry so a retry isn't silently swallowed.
                     for key in [victim.dedupKey, victim.genericDedupKey].compactMap({ $0 }) where recentKeys[key] == victim.enqueuedAt {
                         recentKeys.removeValue(forKey: key)
                     }
-                    logAsync([
-                        "action": "overflow_dropped",
-                        "agent": victim.agent,
-                        "ev": victim.event,
-                        "session": victim.session,
-                        "prio": victim.priority,
-                    ])
+                    evictedVictim = victim
                     queue.append(item)
                 } else {
                     cond.unlock()
                     logAsync([
                         "action": "overflow_dropped",
+                        "event_id": item.eventId,
                         "agent": item.agent,
                         "ev": item.event,
                         "session": item.session,
                         "prio": item.priority,
                     ])
-                    return "{\"status\":\"overflow_dropped\"}\n"
+                    broadcastMirrorEvent(
+                        eventId: item.eventId,
+                        source: item.source,
+                        agent: item.agent,
+                        event: item.event,
+                        ternPane: item.ternPane,
+                        verdict: "overflow_dropped",
+                        reason: "queue_full_low_priority",
+                        commandName: item.commandName,
+                        tookMs: item.tookMs,
+                        exitStatus: item.exitStatus,
+                        dedupTool: item.dedupTool,
+                        text: item.text
+                    )
+                    return ("overflow_dropped", eventId)
                 }
             }
         } else {
@@ -1090,7 +2076,104 @@ final class VoiceNotifyDaemon {
         if let genericKey = genericKey { recentKeys[genericKey] = now }
         cond.signal()
         cond.unlock()
-        return "{\"status\":\"enqueued\"}\n"
+
+        if let victim = evictedVictim {
+            logAsync([
+                "action": "overflow_dropped",
+                "event_id": victim.eventId,
+                "agent": victim.agent,
+                "ev": victim.event,
+                "session": victim.session,
+                "prio": victim.priority,
+            ])
+            broadcastMirrorEvent(
+                eventId: victim.eventId,
+                source: victim.source,
+                agent: victim.agent,
+                event: victim.event,
+                ternPane: victim.ternPane,
+                verdict: "overflow_dropped",
+                reason: "queue_evicted",
+                commandName: victim.commandName,
+                tookMs: victim.tookMs,
+                exitStatus: victim.exitStatus,
+                dedupTool: victim.dedupTool,
+                text: victim.text
+            )
+        }
+
+        logAsync([
+            "action": "enqueued",
+            "event_id": item.eventId,
+            "agent": item.agent,
+            "ev": item.event,
+            "session": item.session,
+            "source": item.source,
+        ])
+        broadcastMirrorEvent(
+            eventId: item.eventId,
+            source: item.source,
+            agent: item.agent,
+            event: item.event,
+            ternPane: item.ternPane,
+            verdict: "enqueued",
+            reason: "enqueued",
+            commandName: item.commandName,
+            tookMs: item.tookMs,
+            exitStatus: item.exitStatus,
+            dedupTool: item.dedupTool,
+            text: item.text
+        )
+        return ("enqueued", eventId)
+    }
+
+    func handleRequest(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return "{\"status\":\"bad_json\"}\n"
+        }
+        if let opVal = json["op"] {
+            if let op = opVal as? String, knownControlOps.contains(op) {
+                return "{\"status\":\"protocol_error\"}\n"
+            }
+            return "{\"status\":\"bad_op\"}\n"
+        }
+        let event = ((json["event"] as? String) ?? "notification").lowercased()
+
+        if event == "ping" {
+            let v = checkRoute(requireHeadphones: requireHeadphones)
+            let ms = manifestStatusSnapshot()
+            let resp: [String: Any] = [
+                "status": "ok",
+                "output": v.output.name,
+                "transport": v.output.transport,
+                "allowed": v.allowed,
+                "reason": v.reason,
+                "mic_busy": v.input.micState.isBusy,
+                "mic_state": v.input.micState.label,
+                "clips": ms.clips,
+                "pools": ms.pools,
+                "tts_sock_present": useTTS && access(ttsSockPath, F_OK) == 0,
+                "allow_sim_route": allowSimRoute,
+                "require_headphones": requireHeadphones,
+                "bridge_protocol": bridgeProtocolVersion,
+                "lease_active": hasActiveLease(),
+                "tern_pools_ready": ms.ternReady,
+                "tern_pools_available": ms.ternAvailable,
+            ]
+            let out = (try? JSONSerialization.data(withJSONObject: resp)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"status\":\"ok\"}"
+            return out + "\n"
+        }
+
+        let (status, eventId) = enqueueFromJSON(json, defaultSource: "hook")
+        if status == "sim_route_disabled" {
+            return "{\"status\":\"sim_route_disabled\"}\n"
+        }
+        if let data = encodeJSONLine(["status": status, "event_id": eventId]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "{\"status\":\"\(status)\"}\n"
     }
 
     private func isRunning() -> Bool {
@@ -1145,7 +2228,8 @@ final class VoiceNotifyDaemon {
         do {
             audioData = try Data(contentsOf: URL(fileURLWithPath: wavPath))
         } catch {
-            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "read_failed", "error": "\(error)"])
+            log(["action": "play_error", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "reason": "read_failed", "error": "\(error)"])
+            emitMirrorForItem(item, verdict: "play_error", reason: "read_failed")
             return
         }
 
@@ -1153,7 +2237,8 @@ final class VoiceNotifyDaemon {
         do {
             player = try AVAudioPlayer(data: audioData)
         } catch {
-            log(["action": "play_error", "agent": item.agent, "ev": item.event, "reason": "decode_failed", "error": "\(error)"])
+            log(["action": "play_error", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "reason": "decode_failed", "error": "\(error)"])
+            emitMirrorForItem(item, verdict: "play_error", reason: "decode_failed")
             return
         }
 
@@ -1161,24 +2246,27 @@ final class VoiceNotifyDaemon {
         player.delegate = delegate
 
         guard player.prepareToPlay() else {
-            log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "prepare_failed"])
+            log(["action": "play_error", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "reason": "prepare_failed"])
+            emitMirrorForItem(item, verdict: "play_error", reason: "prepare_failed")
             return
         }
 
         // HIGH-01: Final route, TTL, and shutdown check AFTER reading WAV and prepareToPlay(), right before play().
         if !isRunning() {
-            log(["action": "play_interrupted_shutdown", "agent": item.agent, "ev": item.event, "session": item.session])
+            log(["action": "play_interrupted_shutdown", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session])
             return
         }
         let finalAge = monotonicNow() - item.enqueuedAt
         if finalAge > ttlSec {
-            log(["action": "ttl_dropped_final", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(finalAge * 100) / 100])
+            log(["action": "ttl_dropped_final", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(finalAge * 100) / 100])
+            emitMirrorForItem(item, verdict: "ttl_dropped", reason: "ttl_expired_final")
             return
         }
         let finalVerdict = checkRoute(requireHeadphones: requireHeadphones)
         if !finalVerdict.allowed {
             log([
                 "action": "blocked_preplay_final",
+                "event_id": item.eventId,
                 "agent": item.agent,
                 "ev": item.event,
                 "session": item.session,
@@ -1187,12 +2275,14 @@ final class VoiceNotifyDaemon {
                 "source": source,
             ])
             rollbackDedupKeys(for: item)
+            emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(finalVerdict.reason), reason: finalVerdict.reason)
             return
         }
 
         let playStart = monotonicNow()
         guard player.play() else {
-            log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "start_failed"])
+            log(["action": "play_error", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "reason": "start_failed"])
+            emitMirrorForItem(item, verdict: "play_error", reason: "start_failed")
             return
         }
 
@@ -1203,13 +2293,14 @@ final class VoiceNotifyDaemon {
         while player.isPlaying {
             if !isRunning() {
                 player.stop()
-                log(["action": "play_interrupted_shutdown", "agent": item.agent, "ev": item.event, "session": item.session])
+                log(["action": "play_interrupted_shutdown", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session])
                 return
             }
             let now = monotonicNow()
             if now >= deadline {
                 player.stop()
-                log(["action": "play_error", "agent": item.agent, "ev": item.event, "session": item.session, "reason": "playback_timeout"])
+                log(["action": "play_error", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "reason": "playback_timeout"])
+                emitMirrorForItem(item, verdict: "play_error", reason: "playback_timeout")
                 return
             }
             if now >= nextRouteCheck {
@@ -1218,12 +2309,14 @@ final class VoiceNotifyDaemon {
                     player.stop()
                     log([
                         "action": "play_interrupted_route",
+                        "event_id": item.eventId,
                         "agent": item.agent,
                         "ev": item.event,
                         "session": item.session,
                         "reason": v.reason,
                         "dev": v.output.name,
                     ])
+                    emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(v.reason), reason: v.reason)
                     return
                 }
                 nextRouteCheck = now + 0.06
@@ -1243,6 +2336,7 @@ final class VoiceNotifyDaemon {
         if let err = snap.decodeError {
             log([
                 "action": "play_error",
+                "event_id": item.eventId,
                 "agent": item.agent,
                 "ev": item.event,
                 "session": item.session,
@@ -1250,11 +2344,13 @@ final class VoiceNotifyDaemon {
                 "error": err,
                 "elapsed_s": elapsedSec,
             ])
+            emitMirrorForItem(item, verdict: "play_error", reason: "decode_error")
             return
         }
         guard snap.finished && snap.succeeded else {
             log([
                 "action": "play_error",
+                "event_id": item.eventId,
                 "agent": item.agent,
                 "ev": item.event,
                 "session": item.session,
@@ -1264,11 +2360,13 @@ final class VoiceNotifyDaemon {
                 "elapsed_s": elapsedSec,
                 "duration_s": round(player.duration * 100) / 100,
             ])
+            emitMirrorForItem(item, verdict: "play_error", reason: "incomplete_playback")
             return
         }
 
         log([
             "action": "played",
+            "event_id": item.eventId,
             "agent": item.agent,
             "ev": item.event,
             "session": item.session,
@@ -1282,21 +2380,47 @@ final class VoiceNotifyDaemon {
             "duration_s": round(player.duration * 100) / 100,
             "elapsed_s": elapsedSec,
         ])
+        emitMirrorForItem(item, verdict: "played", reason: finalVerdict.reason)
+    }
+
+    private func mirrorVerdictForRouteBlock(_ reason: String) -> String {
+        if reason.hasPrefix("blocked_mic_busy") { return "blocked_mic_busy" }
+        if reason.hasPrefix("blocked_mic_unknown") { return "blocked_mic_unknown" }
+        return "blocked_route"
+    }
+
+    private func emitMirrorForItem(_ item: QueuedEvent, verdict: String, reason: String) {
+        broadcastMirrorEvent(
+            eventId: item.eventId,
+            source: item.source,
+            agent: item.agent,
+            event: item.event,
+            ternPane: item.ternPane,
+            verdict: verdict,
+            reason: reason,
+            commandName: item.commandName,
+            tookMs: item.tookMs,
+            exitStatus: item.exitStatus,
+            dedupTool: item.dedupTool,
+            text: item.text
+        )
     }
 
     private func workerLoop() {
         while let item = popHighestPriority() {
             let age = monotonicNow() - item.enqueuedAt
             if age > ttlSec {
-                log(["action": "ttl_dropped", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(age * 100) / 100])
+                log(["action": "ttl_dropped", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(age * 100) / 100])
+                emitMirrorForItem(item, verdict: "ttl_dropped", reason: "ttl_expired")
                 continue
             }
 
             // First pre-synth route check (save GPU work if unplugged / mic busy / mic unknown)
             let (preOk, preReason, preDev) = evaluateRoute(simulated: item.simulatedRoute)
             if !preOk {
-                log(["action": "blocked_preplay", "agent": item.agent, "ev": item.event, "session": item.session, "reason": preReason, "dev": preDev])
+                log(["action": "blocked_preplay", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "reason": preReason, "dev": preDev])
                 rollbackDedupKeys(for: item)
+                emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(preReason), reason: preReason)
                 continue
             }
 
@@ -1333,14 +2457,16 @@ final class VoiceNotifyDaemon {
             }
 
             guard let finalWav = wavPath, f0Med >= minF0Hz else {
-                log(["action": "no_safe_clip", "agent": item.agent, "ev": item.event, "session": item.session])
+                log(["action": "no_safe_clip", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session])
+                emitMirrorForItem(item, verdict: "no_safe_clip", reason: "no_safe_clip")
                 continue
             }
 
             // Re-check TTL after synthesis/fallback before playing stale notifications.
             let postAge = monotonicNow() - item.enqueuedAt
             if postAge > ttlSec {
-                log(["action": "ttl_dropped_post_synth", "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(postAge * 100) / 100])
+                log(["action": "ttl_dropped_post_synth", "event_id": item.eventId, "agent": item.agent, "ev": item.event, "session": item.session, "age_s": round(postAge * 100) / 100])
+                emitMirrorForItem(item, verdict: "ttl_dropped", reason: "ttl_expired_post_synth")
                 continue
             }
 
@@ -1350,6 +2476,7 @@ final class VoiceNotifyDaemon {
             if !postOk {
                 log([
                     "action": "blocked_post_synth",
+                    "event_id": item.eventId,
                     "agent": item.agent,
                     "ev": item.event,
                     "session": item.session,
@@ -1358,13 +2485,15 @@ final class VoiceNotifyDaemon {
                     "source": source,
                 ])
                 rollbackDedupKeys(for: item)
+                emitMirrorForItem(item, verdict: mirrorVerdictForRouteBlock(postReason), reason: postReason)
                 continue
             }
 
-            // Defense-in-depth for H1: simulated routes can NEVER invoke real audio playback.
-            if item.dryRun || item.simulatedRoute != nil || item.simulatedRoutePost != nil {
+            // Defense-in-depth for H1 & --dry-run-all: simulated routes or global dry-run can NEVER invoke real audio playback.
+            if dryRunAll || item.dryRun || item.simulatedRoute != nil || item.simulatedRoutePost != nil {
                 log([
                     "action": "dry_run_play",
+                    "event_id": item.eventId,
                     "agent": item.agent,
                     "ev": item.event,
                     "session": item.session,
@@ -1377,6 +2506,7 @@ final class VoiceNotifyDaemon {
                     "cache_hit": cacheHit,
                     "synth_ms": synthMs,
                 ])
+                emitMirrorForItem(item, verdict: "dry_run_play", reason: postReason)
                 continue
             }
 
@@ -1439,6 +2569,7 @@ final class VoiceNotifyDaemon {
         cond.broadcast()
         cond.unlock()
         guard wasRunning else { return }
+        closeAllControlSessions()
         cleanupSocketAndLock()
         log(["event": "daemon_stopped", "pid": getpid()])
     }
@@ -1552,6 +2683,8 @@ final class VoiceNotifyDaemon {
             "tts_sock": ttsSockPath,
             "use_tts": useTTS,
             "allow_sim_route": allowSimRoute,
+            "dry_run_all": dryRunAll,
+            "lease_ttl_sec": leaseTTLSec,
             "require_headphones": requireHeadphones,
             "pid": getpid(),
         ])
@@ -1616,25 +2749,66 @@ final class VoiceNotifyDaemon {
                 }
 
                 connQueue.async { [weak self] in
+                    var handedOff = false
                     defer {
-                        close(cli)
-                        self?.connSem.signal()
+                        if !handedOff {
+                            close(cli)
+                            self?.connSem.signal()
+                        }
                     }
                     guard let self = self else { return }
                     let deadline = monotonicNow() + 0.5
-                    let resp: String
+                    let rawLine: String
+                    let leftover: Data
                     switch readLineWithDeadline(fd: cli, maxBytes: maxReqBytes, deadline: deadline) {
-                    case .line(let raw):
-                        resp = self.handleRequest(raw)
+                    case .line(let raw, let extra):
+                        rawLine = raw
+                        leftover = extra
                     case .tooLarge:
-                        resp = "{\"status\":\"frame_too_large\"}\n"
+                        if let respData = "{\"status\":\"frame_too_large\"}\n".data(using: .utf8) {
+                            _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                        }
+                        return
                     case .incomplete:
-                        resp = "{\"status\":\"incomplete_frame\"}\n"
+                        if let respData = "{\"status\":\"incomplete_frame\"}\n".data(using: .utf8) {
+                            _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                        }
+                        return
                     case .timeout:
-                        resp = "{\"status\":\"timeout\"}\n"
+                        if let respData = "{\"status\":\"timeout\"}\n".data(using: .utf8) {
+                            _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                        }
+                        return
                     case .ioError:
-                        resp = "{\"status\":\"bad_frame\"}\n"
+                        if let respData = "{\"status\":\"bad_frame\"}\n".data(using: .utf8) {
+                            _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                        }
+                        return
                     }
+
+                    if let handshake = self.tryParseLeaseOpen(rawLine) {
+                        switch handshake {
+                        case .valid(let openReq):
+                            if self.acceptLease(fd: cli, openReq: openReq, leftover: leftover) {
+                                handedOff = true
+                                self.connSem.signal()
+                                return
+                            } else {
+                                let errResp = self.isRunning() ? "{\"status\":\"too_many_leases\"}\n" : "{\"status\":\"shutting_down\"}\n"
+                                if let respData = errResp.data(using: .utf8) {
+                                    _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                                }
+                                return
+                            }
+                        case .reject(let errResp):
+                            if let respData = errResp.data(using: .utf8) {
+                                _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
+                            }
+                            return
+                        }
+                    }
+
+                    let resp = self.handleRequest(rawLine)
                     if let respData = resp.data(using: .utf8) {
                         _ = writeAllWithDeadline(fd: cli, data: respData, deadline: deadline)
                     }
@@ -1682,6 +2856,8 @@ var ttsSockOverride: String? = nil
 var ttsTimeoutSec: TimeInterval = 45.0
 var useTTS = true
 var allowSimRoute = false
+var dryRunAll = false
+var leaseTTLSec: TimeInterval = defaultLeaseTTLSec
 var requireHeadphones = false
 var selfTestRoute = false
 var checkRouteOnly = false
@@ -1694,6 +2870,8 @@ while idx < args.count {
     case "--tts-timeout": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { ttsTimeoutSec = v; idx += 1 }
     case "--no-tts": useTTS = false
     case "--allow-sim-route": allowSimRoute = true
+    case "--dry-run-all": dryRunAll = true
+    case "--lease-ttl-sec": if idx + 1 < args.count, let v = Double(args[idx + 1]), v > 0 { leaseTTLSec = v; idx += 1 }
     case "--require-headphones": requireHeadphones = true
     case "--self-test-route": selfTestRoute = true
     case "--check-route": checkRouteOnly = true
@@ -1737,6 +2915,8 @@ let daemon = VoiceNotifyDaemon(
     ttsTimeoutSec: ttsTimeoutSec,
     useTTS: useTTS,
     allowSimRoute: allowSimRoute,
+    dryRunAll: dryRunAll,
+    leaseTTLSec: leaseTTLSec,
     requireHeadphones: requireHeadphones
 )
 do {

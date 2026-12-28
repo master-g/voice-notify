@@ -1393,6 +1393,706 @@ assert.equal(s.env.VOICE_NOTIFY_SUMMARY, undefined);
     print("[PASS] Claude voice-summary mod: text gates, static fallback, answered/paused suppression")
 
 
+class ControlClient:
+    """Line-buffered persistent UDS client for testing voice-notifyd's ControlHub."""
+
+    def __init__(self, sock_path: str, timeout: float = 2.0):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(sock_path)
+        self._buf = bytearray()
+
+    def send_raw(self, raw: bytes, chunk_size: int | None = None, delay: float = 0.0) -> None:
+        if chunk_size is None:
+            self.sock.sendall(raw)
+        else:
+            for i in range(0, len(raw), chunk_size):
+                self.sock.sendall(raw[i : i + chunk_size])
+                if delay > 0:
+                    time.sleep(delay)
+
+    def send_json(self, obj: dict, chunk_size: int | None = None, delay: float = 0.0) -> None:
+        raw = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_raw(raw, chunk_size=chunk_size, delay=delay)
+
+    def recv_line(self, timeout: float = 2.0) -> bytes | None:
+        self.sock.settimeout(timeout)
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl])
+                del self._buf[: nl + 1]
+                return line
+            part = self.sock.recv(4096)
+            if not part:
+                if self._buf:
+                    rem = bytes(self._buf)
+                    self._buf.clear()
+                    return rem
+                return None
+            self._buf.extend(part)
+
+    def recv_json(self, timeout: float = 2.0) -> dict | None:
+        line = self.recv_line(timeout=timeout)
+        if line is None:
+            return None
+        return json.loads(line.decode("utf-8"))
+
+    def recv_op(self, op: str, timeout: float = 2.0) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise AssertionError(f"Timed out waiting for op={op}")
+            msg = self.recv_json(timeout=rem)
+            assert msg is not None, f"EOF while waiting for op={op}"
+            if msg.get("op") == op:
+                return msg
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "ControlClient":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+def check_control_channel_and_bridge() -> None:
+    """Ticket 01: daemon protocol discovery, ControlHub FD handover/lease lifecycle, and --bridge."""
+    required_tern_pools = [
+        "tern:command_failed",
+        "tern:command_finished",
+        "tern:error",
+        "tern:needs_input",
+        "tern:permission_prompt",
+        "tern:stop",
+    ]
+
+    # T1.1: ping discovery fields, tern_pools_ready (5/6 vs 6/6 + low-F0 gate), bad_op/protocol_error, prod sim_frontmost, --dry-run-all
+    with tempfile.TemporaryDirectory(prefix="vn-t01-disc-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+
+        # Start with 5/6 tern pools valid + 1 low-F0 tern:command_failed -> tern_pools_ready must be False
+        manifest: dict[str, dict] = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "ok", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "claude:notification#0": {"agent": "claude", "event": "notification", "voice": "default", "text": "n", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "t1", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_failed#0": {"agent": "tern", "event": "command_failed", "voice": "default", "text": "t2", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 120.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "t3", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "t4", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "t5", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "t6", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        # Production mode (NO --allow-sim-route), WITH --dry-run-all so no real audio can ever play
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--dry-run-all"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock) and (os.stat(sock).st_mode & 0o777) == 0o600:
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "T1.1 daemon socket did not appear"
+
+            ping = send_uds(sock, {"event": "ping"})
+            for existing_key in (
+                "status", "output", "transport", "allowed", "reason",
+                "mic_busy", "mic_state", "clips", "pools",
+                "tts_sock_present", "allow_sim_route", "require_headphones",
+            ):
+                assert existing_key in ping, f"Missing existing ping key {existing_key}: {ping}"
+            assert ping["bridge_protocol"] == 1, ping
+            assert ping["lease_active"] is False, ping
+            assert ping["tern_pools_ready"] is False, ping
+            assert sorted(ping["tern_pools_available"]) == [p for p in required_tern_pools if p != "tern:command_failed"], ping
+
+            # Hot-reload manifest with valid F0 for tern:command_failed -> all 6 ready
+            time.sleep(0.05)
+            manifest["tern:command_failed#0"]["f0_med_hz"] = 340.0
+            (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            ping2 = send_uds(sock, {"event": "ping"})
+            assert ping2["tern_pools_ready"] is True, ping2
+            assert sorted(ping2["tern_pools_available"]) == required_tern_pools, ping2
+
+            # Unknown op and unauthenticated control frames must be rejected and NEVER fall back to claude:notification
+            r_bad_op = send_uds(sock, {"op": "totally_unknown_op"})
+            assert r_bad_op["status"] == "bad_op", r_bad_op
+            for unauth_frame in (
+                {"op": "lease_update", "window_count": 2},
+                {"op": "heartbeat", "ts_ms": 123},
+                {"op": "emit", "agent": "claude", "event": "stop", "session": "unauth-emit"},
+                {"op": "ping_route"},
+                {"op": "pane_lifecycle", "tern_pane": "1", "kind": "pane_closed"},
+                {"op": "lease_open", "protocol": 99, "client": "tern"},
+            ):
+                r_unauth = send_uds(sock, unauth_frame)
+                assert r_unauth["status"] == "protocol_error", f"Expected protocol_error for {unauth_frame}, got {r_unauth}"
+
+            # Production mode rejects sim_frontmost (including null) on short connections
+            r_sf1 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "sf-1", "sim_frontmost": "so.stencil.tern"})
+            r_sf2 = send_uds(sock, {"agent": "claude", "event": "stop", "session": "sf-2", "sim_frontmost": None})
+            assert r_sf1["status"] == "sim_route_disabled", r_sf1
+            assert r_sf2["status"] == "sim_route_disabled", r_sf2
+
+            # --dry-run-all forces dry_run_play (or blocked_preplay if host mic busy), NEVER real played
+            r_dry = send_uds(sock, {"agent": "claude", "event": "stop", "session": "dry-all-check", "dry_run": False})
+            assert r_dry["status"] == "enqueued", r_dry
+            rows = wait_for_log(
+                log_path,
+                lambda rs: any(
+                    r.get("session") == "dry-all-check" and r.get("action") in ("dry_run_play", "blocked_preplay")
+                    for r in rs
+                ),
+                desc="dry-all-check settled without real play",
+            )
+            assert not any(r.get("action") == "played" for r in rows), f"--dry-run-all allowed real audio playback: {rows}"
+            assert not any(r.get("ev") == "notification" for r in rows), f"Unknown/unauth op fell back to notification: {rows}"
+            # Production mode rejects sim_* on control frames (lease_open and active session frames)
+            with ControlClient(sock) as c_sim_open:
+                c_sim_open.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "sim-o", "epoch": 1, "sim_frontmost": "so.stencil.tern"})
+                r_so = c_sim_open.recv_json()
+                assert r_so and r_so.get("status") == "sim_route_disabled", r_so
+
+            with ControlClient(sock) as c_sim_ctrl:
+                c_sim_ctrl.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "sim-c", "epoch": 1})
+                ack = c_sim_ctrl.recv_op("lease_ack")
+                assert ack["status"] == "ok", ack
+                c_sim_ctrl.send_json({"op": "lease_update", "sim_frontmost": "so.stencil.tern"})
+                r_su = c_sim_ctrl.recv_json()
+                assert r_su and r_su.get("status") == "sim_route_disabled", r_su
+                c_sim_ctrl.send_json({"op": "emit", "event_id": "ev-sim-prod", "source": "tern_native", "agent": "claude", "event": "stop", "session": "s", "sim_route": "airpods_ok"})
+                r_se = c_sim_ctrl.recv_json()
+                assert r_se and r_se.get("status") == "sim_route_disabled", r_se
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+    print("[PASS] T1.1: ping discovery, tern_pools_ready, bad_op/protocol_error, prod sim_frontmost, --dry-run-all")
+
+    # T1.2: Coalesced lease_open+lease_update+heartbeat, 1-byte & split-UTF-8 framing, 32 concurrent short conns,
+    #       short TTL expiry, EOF revoke, and 8-connection hard cap (too_many_leases)
+    with tempfile.TemporaryDirectory(prefix="vn-t01-ctrl-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "ok", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_failed#0": {"agent": "tern", "event": "command_failed", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--lease-ttl-sec", "0.6"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock) and (os.stat(sock).st_mode & 0o777) == 0o600:
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "T1.2 daemon socket did not appear"
+
+            # Coalesced lease_open\nlease_update\nping_route\n in a SINGLE sendall -> leftover must NOT be lost!
+            with ControlClient(sock) as c1:
+                coalesced = (
+                    json.dumps({
+                        "op": "lease_open",
+                        "protocol": 1,
+                        "client": "tern",
+                        "conn_id": "conn-coal",
+                        "epoch": 7,
+                        "app_bundle_id": "so.stencil.tern",
+                        "policy": {"mode": "always", "muted": False, "high_priority_passthrough": True},
+                        "window_count": 1,
+                        "focused_pane_action": "clear",
+                    })
+                    + "\n"
+                    + json.dumps({
+                        "op": "lease_update",
+                        "policy": {"mode": "unfocused_pane", "muted": True, "high_priority_passthrough": False},
+                        "window_count": 3,
+                        "focused_pane_action": "set",
+                        "focused_pane": "2220498092049",
+                    })
+                    + "\n"
+                    + json.dumps({"op": "ping_route"})
+                    + "\n"
+                ).encode("utf-8")
+                c1.send_raw(coalesced)
+                ack = c1.recv_op("lease_ack")
+                assert ack["status"] == "ok" and ack["conn_id"] == "conn-coal" and ack["epoch"] == 7, ack
+                assert ack["tern_pools_ready"] is True, ack
+                rs = c1.recv_op("route_state")
+                assert "route" in rs and rs["tern_pools_ready"] is True, rs
+                wait_for_log(
+                    log_path,
+                    lambda rows: any(
+                        r.get("event") == "lease_updated"
+                        and r.get("conn_id") == "conn-coal"
+                        and r.get("window_count") == 3
+                        and r.get("focused_pane") == "2220498092049"
+                        and r.get("muted") is True
+                        for r in rows
+                    ),
+                    desc="coalesced lease_update processed",
+                )
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is True
+
+                # 1-byte and split-UTF-8 framing over the active control channel
+                utf8_emit = {
+                    "op": "emit",
+                    "event_id": "ev-utf8-1",
+                    "source": "tern_native",
+                    "agent": "claude",
+                    "event": "stop",
+                    "session": "utf8-s1",
+                    "tern_pane": "2220498092049",
+                    "command_name": "日本語コマンド",
+                    "sim_route": "airpods_ok",
+                }
+                c1.send_json(utf8_emit, chunk_size=1, delay=0.0005)
+                c1.send_json({"op": "pane_lifecycle", "tern_pane": "2220498092049", "kind": "command_finished", "execution_generation": 2}, chunk_size=2)
+                c1.send_json({"op": "heartbeat", "ts_ms": 1001}, chunk_size=1)
+                hb_ack = c1.recv_op("heartbeat_ack")
+                assert hb_ack["status"] == "ok", hb_ack
+                wait_for_log(
+                    log_path,
+                    lambda rows: any(r.get("event_id") == "ev-utf8-1" and r.get("action") == "dry_run_play" for r in rows),
+                    desc="1-byte split UTF-8 emit played",
+                )
+
+                # While lease is active, run 2 rounds of 32 concurrent short connections -> zero connSem slot leak!
+                for round_i in range(2):
+                    def _short_ping(i: int) -> dict:
+                        return send_uds(sock, {"event": "ping"}, timeout=2.0)
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+                        results = [f.result() for f in [ex.submit(_short_ping, i) for i in range(32)]]
+                    assert len(results) == 32 and all(r.get("status") == "ok" and r.get("lease_active") is True for r in results), (
+                        f"Round {round_i} short-conn failure under active lease: {[r for r in results if r.get('status') != 'ok'][:3]}"
+                    )
+                    # Keep lease alive between rounds
+                    c1.send_json({"op": "heartbeat", "ts_ms": 2000 + round_i})
+                    assert c1.recv_op("heartbeat_ack")["status"] == "ok"
+
+            # Closing c1 (EOF) must immediately revoke lease
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if send_uds(sock, {"event": "ping"})["lease_active"] is False:
+                    break
+                time.sleep(0.02)
+            assert send_uds(sock, {"event": "ping"})["lease_active"] is False, "EOF did not revoke lease!"
+
+            # Short TTL expiry (0.6s): heartbeat refreshes TTL, silence causes expiry
+            with ControlClient(sock) as c_ttl:
+                c_ttl.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "conn-ttl", "epoch": 1})
+                assert c_ttl.recv_op("lease_ack")["status"] == "ok"
+                time.sleep(0.35)
+                c_ttl.send_json({"op": "heartbeat", "ts_ms": 3000})
+                assert c_ttl.recv_op("heartbeat_ack")["status"] == "ok"
+                time.sleep(0.35)
+                # Still alive because heartbeat refreshed TTL at 0.35s (expires at ~0.95s)
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is True, "Heartbeat did not refresh lease TTL!"
+                # Now stay silent past 0.6s TTL -> must expire and flip lease_active to False
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    if send_uds(sock, {"event": "ping"})["lease_active"] is False:
+                        break
+                    time.sleep(0.05)
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is False, "Lease did not expire after TTL!"
+
+            # Hard cap of 8 concurrent control connections -> 9th receives too_many_leases
+            clients: list[ControlClient] = []
+            try:
+                for idx in range(8):
+                    cli = ControlClient(sock)
+                    cli.send_json({"op": "lease_open", "protocol": 1, "client": f"cap-{idx}", "conn_id": f"cap-{idx}", "epoch": 1})
+                    assert cli.recv_op("lease_ack")["status"] == "ok"
+                    clients.append(cli)
+                with ControlClient(sock) as c9:
+                    c9.send_json({"op": "lease_open", "protocol": 1, "client": "cap-9", "conn_id": "cap-9", "epoch": 1})
+                    r9 = c9.recv_json()
+                    assert r9 and r9.get("status") == "too_many_leases", f"Expected too_many_leases on 9th conn, got {r9}"
+            finally:
+                for cli in clients:
+                    cli.close()
+            # Ensure all 8 slots were released after close
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if send_uds(sock, {"event": "ping"})["lease_active"] is False:
+                    break
+                time.sleep(0.03)
+            assert send_uds(sock, {"event": "ping"})["lease_active"] is False
+
+            # T1.3: Overlapping lease_open atomic supersedure + stale EOF/update/TTL callback isolation
+            c_old = ControlClient(sock)
+            c_new = ControlClient(sock)
+            try:
+                c_old.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "gen-A", "epoch": 1})
+                ack_a = c_old.recv_op("lease_ack")
+                assert ack_a["conn_id"] == "gen-A" and ack_a["epoch"] == 1, ack_a
+
+                # New generation overlaps before old disconnects
+                t0_sup = time.perf_counter()
+                c_new.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "gen-B", "epoch": 2, "window_count": 2})
+                ack_b = c_new.recv_op("lease_ack")
+                sup_ms = (time.perf_counter() - t0_sup) * 1000.0
+                assert ack_b["conn_id"] == "gen-B" and ack_b["epoch"] == 2 and sup_ms < 200.0, (ack_b, sup_ms)
+
+                # Old client gets lease_superseded and then EOF
+                sup_msg = c_old.recv_op("lease_superseded")
+                assert sup_msg["conn_id"] == "gen-A", sup_msg
+                assert c_old.recv_line(timeout=1.0) is None, "Superseded connection was not closed by daemon!"
+
+                # Close old client + wait past old's 0.6s TTL while B heartbeats -> B must stay completely intact!
+                c_old.close()
+                for hb_i in range(3):
+                    time.sleep(0.25)
+                    c_new.send_json({"op": "heartbeat", "ts_ms": 5000 + hb_i})
+                    assert c_new.recv_op("heartbeat_ack")["status"] == "ok"
+                    assert send_uds(sock, {"event": "ping"})["lease_active"] is True
+
+                # Verify even a backpressured/unread old client never blocks a new generation's lease_ack
+                c_new.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                pad_text = "P" * 2048
+                for i in range(60):
+                    send_uds(sock, {"agent": "claude", "event": "stop", "session": f"bp-sup-{i}", "text": pad_text, "sim_route": "airpods_ok"})
+                with ControlClient(sock) as c_gen_c:
+                    t0_c = time.perf_counter()
+                    c_gen_c.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "gen-C", "epoch": 3})
+                    ack_c = c_gen_c.recv_op("lease_ack", timeout=1.0)
+                    c_ms = (time.perf_counter() - t0_c) * 1000.0
+                    assert ack_c["conn_id"] == "gen-C" and c_ms < 200.0, (ack_c, c_ms)
+                    c_new.close()
+                    time.sleep(0.15)
+                    assert send_uds(sock, {"event": "ping"})["lease_active"] is True
+            finally:
+                c_old.close()
+                c_new.close()
+
+            print("[PASS] T1.3: overlapping lease_open atomic supersedure + stale callback isolation")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+    print("[PASS] T1.2: coalesced handover, 1-byte UTF-8 framing, 32 concurrent short conns, EOF/TTL revoke, 8-conn cap")
+
+    # T1.4 + T1.5: Slow-subscriber mirror overflow + 10 concurrent Hooks (<80ms) + Voice Bridge (--bridge)
+    with tempfile.TemporaryDirectory(prefix="vn-t01-bridge-") as td:
+        base = Path(td)
+        cache_dir = base / "cache"
+        cache_dir.mkdir()
+        wav_ok = cache_dir / "ok.wav"
+        wav_ok.write_bytes(b"RIFF")
+        manifest = {
+            "claude:stop#0": {"agent": "claude", "event": "stop", "voice": "default", "text": "ok", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "agy:stop#0": {"agent": "agy", "event": "stop", "voice": "default", "text": "ok", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:stop#0": {"agent": "tern", "event": "stop", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_finished#0": {"agent": "tern", "event": "command_finished", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:command_failed#0": {"agent": "tern", "event": "command_failed", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:needs_input#0": {"agent": "tern", "event": "needs_input", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:error#0": {"agent": "tern", "event": "error", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+            "tern:permission_prompt#0": {"agent": "tern", "event": "permission_prompt", "voice": "default", "text": "t", "wav": str(wav_ok), "duration_s": 1.0, "f0_med_hz": 350.0},
+        }
+        (cache_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        sock = str(base / "notify.sock")
+        log_path = base / "logs" / "daemon.jsonl"
+
+        # T1.5a: Bridge socket security checks (missing, non-socket regular file, 0644 perms)
+        missing_res = subprocess.run(
+            [str(HOOK_BIN), "--bridge", "--sock", str(base / "missing.sock")],
+            input=b"",
+            capture_output=True,
+            timeout=3.0,
+        )
+        assert missing_res.returncode != 0 and "socket_not_found" in missing_res.stderr.decode("utf-8"), missing_res
+
+        reg_file = base / "not_a_sock"
+        reg_file.write_text("hi", encoding="utf-8")
+        reg_res = subprocess.run(
+            [str(HOOK_BIN), "--bridge", "--sock", str(reg_file)],
+            input=b"",
+            capture_output=True,
+            timeout=3.0,
+        )
+        assert reg_res.returncode != 0 and "not_a_socket" in reg_res.stderr.decode("utf-8"), reg_res
+
+        # T1.5b: Bridge rejects 0644 socket AND probes legacy daemon without ever sending lease_open
+        legacy_sock = base / "legacy.sock"
+        legacy_received: list[str] = []
+        legacy_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        legacy_srv.bind(str(legacy_sock))
+        os.chmod(legacy_sock, 0o644)
+        legacy_srv.listen(4)
+        legacy_srv.settimeout(0.2)
+        legacy_stop = threading.Event()
+
+        def _serve_legacy() -> None:
+            while not legacy_stop.is_set():
+                try:
+                    conn, _ = legacy_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.0)
+                    data = conn.recv(4096)
+                    if data:
+                        line = data.decode("utf-8", errors="replace").strip()
+                        legacy_received.append(line)
+                        # Old voice-notifyd ping response: NO bridge_protocol!
+                        conn.sendall(b'{"status":"ok","clips":10,"pools":5}\n')
+
+        legacy_thread = threading.Thread(target=_serve_legacy, daemon=True)
+        legacy_thread.start()
+        try:
+            perm_res = subprocess.run(
+                [str(HOOK_BIN), "--bridge", "--sock", str(legacy_sock)],
+                input=b"",
+                capture_output=True,
+                timeout=3.0,
+            )
+            assert perm_res.returncode != 0 and "unsafe_socket_permissions" in perm_res.stderr.decode("utf-8"), perm_res
+            assert legacy_received == [], f"Bridge connected to 0644 socket: {legacy_received}"
+
+            os.chmod(legacy_sock, 0o600)
+            old_res = subprocess.run(
+                [str(HOOK_BIN), "--bridge", "--sock", str(legacy_sock)],
+                input=b'{"op":"lease_open","protocol":1,"client":"tern","conn_id":"should-not-send","epoch":1}\n',
+                capture_output=True,
+                timeout=3.0,
+            )
+            assert old_res.returncode != 0, f"Bridge must fail against legacy daemon: {old_res}"
+            old_err = json.loads(old_res.stderr.decode("utf-8").strip().splitlines()[-1])
+            assert old_err.get("error") == "daemon_protocol_unsupported", old_err
+            assert len(legacy_received) == 1 and '"ping"' in legacy_received[0], (
+                f"Bridge sent non-ping frame to legacy daemon: {legacy_received}"
+            )
+        finally:
+            legacy_stop.set()
+            legacy_srv.close()
+            legacy_thread.join(timeout=2.0)
+
+        proc = subprocess.Popen(
+            [str(DAEMON_BIN), "--base-dir", str(base), "--no-tts", "--allow-sim-route", "--dry-run-all", "--lease-ttl-sec", "15.0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for _ in range(60):
+                if os.path.exists(sock) and (os.stat(sock).st_mode & 0o777) == 0o600:
+                    break
+                time.sleep(0.05)
+            assert os.path.exists(sock), "T1.4 daemon socket did not appear"
+
+            # Warm up hook binary so dyld/page cache doesn't skew the dedicated 80 ms budget check.
+            subprocess.check_output(
+                [str(HOOK_BIN), "--agent", "agy", "--sock", str(base / "missing.sock"), "--emit-empty-json"],
+                input=b"{}",
+            )
+
+            # T1.4: Slow-subscriber mirror queue overflow + partial-write recovery + 10 concurrent Hooks < 80 ms confirmed by event_id
+            with ControlClient(sock) as c_slow:
+                c_slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                c_slow.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "slow-sub", "epoch": 1})
+                assert c_slow.recv_op("lease_ack")["status"] == "ok"
+
+                # Stop reading on c_slow and flood > 120 events (~2.5 KB each) to saturate kernel buffer & mirror queue
+                flood_pad = "あ" * 800  # 2400 UTF-8 bytes per mirror_event
+                total_flood = 120
+                for i in range(total_flood):
+                    r = send_uds(sock, {"agent": "claude", "event": "stop", "session": f"flood-{i}", "text": flood_pad, "sim_route": "airpods_ok"})
+                    assert r["status"] in ("enqueued", "overflow_dropped") and r.get("event_id"), r
+
+                # Enqueue a control frame while mirror output is saturated -> must NOT be dropped by mirror overflow
+                c_slow.send_json({"op": "ping_route"})
+
+                # While mirror output is saturated, run 10 concurrent real Hooks within dedicated 80 ms budget
+                def _run_saturated_hook(idx: int) -> tuple[int, float]:
+                    t0_h = time.perf_counter()
+                    out = subprocess.check_output(
+                        [str(HOOK_BIN), "--agent", "agy", "--event", "stop", "--sock", sock, "--sim-route", "airpods_ok", "--emit-empty-json"],
+                        input=json.dumps({
+                            "conversationId": f"sat-hook-{idx}",
+                            "rootConversationId": f"sat-hook-{idx}",
+                            "hookEventName": "Stop",
+                            "fullyIdle": True,
+                        }).encode("utf-8"),
+                    )
+                    ms = (time.perf_counter() - t0_h) * 1000.0
+                    assert out.decode("utf-8").strip() == "{}"
+                    return idx, ms
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                    hook_results = [f.result() for f in [ex.submit(_run_saturated_hook, i) for i in range(10)]]
+                max_sat_ms = max(ms for _, ms in hook_results)
+                assert max_sat_ms < 80.0, f"Saturated-mirror concurrent Hook exceeded 80 ms budget: {hook_results}"
+
+                sat_rows = wait_for_log(
+                    log_path,
+                    lambda rows: len({
+                        r.get("session")
+                        for r in rows
+                        if str(r.get("session", "")).startswith("sat-hook-")
+                        and r.get("action") in ("enqueued", "overflow_dropped")
+                        and r.get("event_id")
+                    }) == 10,
+                    timeout=3.0,
+                    desc="all 10 saturated-mirror hooks accepted with event_id",
+                )
+                sat_event_ids = {
+                    r["event_id"]
+                    for r in sat_rows
+                    if str(r.get("session", "")).startswith("sat-hook-")
+                    and r.get("action") in ("enqueued", "overflow_dropped")
+                    and r.get("event_id")
+                }
+                assert len(sat_event_ids) == 10, f"Expected 10 distinct event_ids, got {len(sat_event_ids)}"
+
+                # Resume reading on c_slow and drain ALL buffered frames + heartbeat_ack
+                c_slow.send_json({"op": "heartbeat", "ts_ms": 9999})
+                saw_route_state = False
+                saw_hb_ack = False
+                mirror_count = 0
+                drain_deadline = time.monotonic() + 4.0
+                while time.monotonic() < drain_deadline:
+                    try:
+                        raw_line = c_slow.recv_line(timeout=0.15 if saw_hb_ack else max(0.1, drain_deadline - time.monotonic()))
+                    except socket.timeout:
+                        if saw_hb_ack:
+                            break
+                        continue
+                    assert raw_line is not None, "Slow subscriber disconnected unexpectedly during drain"
+                    msg = json.loads(raw_line.decode("utf-8"))
+                    op = msg.get("op")
+                    if op == "route_state":
+                        saw_route_state = True
+                    elif op == "heartbeat_ack":
+                        saw_hb_ack = True
+                    elif op == "mirror_event":
+                        mirror_count += 1
+                assert saw_route_state, "Control frame route_state was dropped during mirror overflow!"
+                assert saw_hb_ack, "Did not receive heartbeat_ack after draining slow subscriber!"
+                assert 10 < mirror_count < total_flood * 2, f"Expected bounded mirror queue (10 < n < {total_flood * 2}), got {mirror_count}"
+            print(f"[PASS] T1.4: slow-sub overflow/partial-write recovery (mirrors={mirror_count}), 10 saturated Hooks max={max_sat_ms:.1f}ms (<80ms)")
+
+            # T1.5c: Real --bridge full-duplex + clean exit on lease_superseded
+            b1 = subprocess.Popen(
+                [str(HOOK_BIN), "--bridge", "--sock", sock],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert b1.stdin and b1.stdout
+                b1.stdin.write(b'{"op":"lease_open","protocol":1,"client":"tern","conn_id":"bridge-1","epoch":1}\n')
+                b1.stdin.flush()
+                ack_line = b1.stdout.readline()
+                ack_obj = json.loads(ack_line.decode("utf-8"))
+                assert ack_obj["op"] == "lease_ack" and ack_obj["conn_id"] == "bridge-1", ack_obj
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is True
+
+                b1.stdin.write(b'{"op":"heartbeat","ts_ms":111}\n')
+                b1.stdin.flush()
+                hb_obj = json.loads(b1.stdout.readline().decode("utf-8"))
+                assert hb_obj["op"] == "heartbeat_ack" and hb_obj["status"] == "ok", hb_obj
+
+                # Trigger a short-connection event and receive mirror_event over bridge stdout
+                ev_resp = send_uds(sock, {"agent": "claude", "event": "stop", "session": "bridge-mirror-1", "sim_route": "airpods_ok"})
+                assert ev_resp["status"] == "enqueued", ev_resp
+                mir_obj = json.loads(b1.stdout.readline().decode("utf-8"))
+                assert mir_obj["op"] == "mirror_event" and mir_obj["event_id"] == ev_resp["event_id"], mir_obj
+
+                # Supersede bridge-1 with a new ControlClient -> bridge-1 forwards lease_superseded and exits 0!
+                with ControlClient(sock) as c_sup:
+                    c_sup.send_json({"op": "lease_open", "protocol": 1, "client": "tern", "conn_id": "bridge-2", "epoch": 2})
+                    assert c_sup.recv_op("lease_ack")["conn_id"] == "bridge-2"
+                    saw_sup = False
+                    for _ in range(10):
+                        line = b1.stdout.readline()
+                        if not line:
+                            break
+                        obj = json.loads(line.decode("utf-8"))
+                        if obj.get("op") == "lease_superseded":
+                            saw_sup = True
+                            break
+                    assert saw_sup, "Bridge did not forward lease_superseded to stdout!"
+                    assert b1.wait(timeout=2.0) == 0, f"Bridge exited with {b1.returncode} on lease_superseded"
+            finally:
+                if b1.poll() is None:
+                    b1.kill()
+                    b1.wait(timeout=2)
+
+            # T1.5d: Bridge stdout stalled/backpressured + stdin EOF -> MUST immediately close UDS and exit 0!
+            b2 = subprocess.Popen(
+                [str(HOOK_BIN), "--bridge", "--sock", sock],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert b2.stdin and b2.stdout
+                b2.stdin.write(b'{"op":"lease_open","protocol":1,"client":"tern","conn_id":"bridge-stall","epoch":1}\n')
+                b2.stdin.flush()
+                ack2 = json.loads(b2.stdout.readline().decode("utf-8"))
+                assert ack2["op"] == "lease_ack" and ack2["conn_id"] == "bridge-stall", ack2
+
+                # Stop reading b2.stdout completely and flood > 500 KB of mirror events to backpressure stdout pipe!
+                stall_pad = "Z" * 2400
+                for i in range(120):
+                    send_uds(sock, {"agent": "claude", "event": "stop", "session": f"bstall-{i}", "text": stall_pad, "sim_route": "airpods_ok"})
+                time.sleep(0.15)
+                assert b2.poll() is None, f"Bridge exited prematurely during stdout stall: {b2.returncode}"
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is True
+
+                # Close stdin while stdout is completely unread/stalled -> bridge MUST exit 0 and release lease within ms!
+                t0_eof = time.perf_counter()
+                b2.stdin.close()
+                rc = b2.wait(timeout=1.5)
+                eof_ms = (time.perf_counter() - t0_eof) * 1000.0
+                assert rc == 0 and eof_ms < 500.0, f"Stalled bridge failed stdin EOF exit: rc={rc}, ms={eof_ms:.1f}"
+
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if send_uds(sock, {"event": "ping"})["lease_active"] is False:
+                        break
+                    time.sleep(0.02)
+                assert send_uds(sock, {"event": "ping"})["lease_active"] is False, "Daemon lease stayed active after stalled bridge stdin EOF!"
+                print(f"[PASS] T1.5: --bridge security, legacy probe, full-duplex, supersede, stdout-stall stdin-EOF release ({eof_ms:.1f}ms)")
+            finally:
+                if b2.poll() is None:
+                    b2.kill()
+                    b2.wait(timeout=2)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+
 def main() -> None:
     os.environ.pop("VOICE_NOTIFY_SUMMARY", None)  # set when run inside a session that has the summary mod
     # 0. Static + unit checks
@@ -1417,6 +2117,9 @@ def main() -> None:
 
     # 2b. Lost socket (e.g. external volume dropped and remounted) triggers a non-zero exit
     check_lost_socket_exits_nonzero()
+
+    # 2d. Ticket 01: daemon control channel, safe FD handover & Voice Bridge
+    check_control_channel_and_bridge()
 
     # 2c. Default route policy (no --require-headphones): speakers/HDMI/virtual outputs allowed when mic is idle,
     #     while mic busy/unknown still fail closed before TTS and post-synth.
